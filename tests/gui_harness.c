@@ -51,6 +51,52 @@ static gboolean respond_to_prompt(gpointer data) {
 
 int main(int argc, char **argv) {
     if (!gtk_init_check(NULL, NULL)) return 77;
+    if (argc == 2 && !strcmp(argv[1], "theme")) {
+        g_unsetenv("GTK_THEME");
+        GtkSettings *settings = gtk_settings_get_default();
+        gboolean dark = FALSE;
+        apply_color_scheme(1);
+        g_object_get(settings, "gtk-application-prefer-dark-theme", &dark, NULL);
+        if (!dark) return 1;
+        apply_color_scheme(2);
+        g_object_get(settings, "gtk-application-prefer-dark-theme", &dark, NULL);
+        if (dark) return 2;
+#if defined(__APPLE__) && defined(GDK_WINDOWING_QUARTZ)
+        int system_dark = macos_appearance_is_dark();
+        if (system_dark < 0) return 3;
+        refresh_macos_appearance(NULL);
+        g_object_get(settings, "gtk-application-prefer-dark-theme", &dark, NULL);
+        if (dark != (system_dark != 0)) return 4;
+        /* Change only this test application's effective appearance. The Mac's
+         * system preference is untouched, and the same live bridge is used. */
+        typedef void *(*lookup)(const char *);
+        typedef void *(*send0)(void *, void *);
+        typedef void *(*send_obj)(void *, void *, void *);
+        typedef void *(*send_str)(void *, void *, const char *);
+        typedef void (*send_void)(void *, void *, void *);
+        lookup klass = (lookup)dlsym(RTLD_DEFAULT, "objc_getClass");
+        lookup selector = (lookup)dlsym(RTLD_DEFAULT, "sel_registerName");
+        send0 message0 = (send0)dlsym(RTLD_DEFAULT, "objc_msgSend");
+        send_obj message_obj = (send_obj)dlsym(RTLD_DEFAULT, "objc_msgSend");
+        send_str message_str = (send_str)dlsym(RTLD_DEFAULT, "objc_msgSend");
+        send_void message_void = (send_void)dlsym(RTLD_DEFAULT, "objc_msgSend");
+        if (!klass || !selector || !message0 || !message_obj || !message_str || !message_void) return 5;
+        void *application = message0(klass("NSApplication"), selector("sharedApplication"));
+        const char *appearances[] = {"NSAppearanceNameDarkAqua", "NSAppearanceNameAqua"};
+        for (int n = 0; n < 2; ++n) {
+            void *name = message_str(klass("NSString"), selector("stringWithUTF8String:"), appearances[n]);
+            void *appearance = message_obj(klass("NSAppearance"), selector("appearanceNamed:"), name);
+            if (!appearance) return 6;
+            message_void(application, selector("setAppearance:"), appearance);
+            refresh_macos_appearance(NULL);
+            g_object_get(settings, "gtk-application-prefer-dark-theme", &dark, NULL);
+            if (dark != (n == 0)) return 7;
+        }
+        message_void(application, selector("setAppearance:"), NULL);
+        refresh_macos_appearance(NULL);
+#endif
+        return 0;
+    }
     if (argc == 2 && (!strcmp(argv[1], "accept") || !strcmp(argv[1], "cancel"))) {
         g_timeout_add(50, respond_to_prompt, GINT_TO_POINTER(!strcmp(argv[1], "accept")));
         int rc = prompt_password("Test administrator authentication");

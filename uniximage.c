@@ -34,6 +34,7 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <sys/utsname.h>
+#include <sys/statvfs.h>
 #include <dirent.h>
 #include <time.h>
 #include <stdint.h>
@@ -46,6 +47,8 @@
 #include <locale.h>
 #include <spawn.h>
 #include <poll.h>
+#include <pwd.h>
+#include <grp.h>
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -69,6 +72,9 @@
 
 #ifndef CLI_MODE
 #include <gtk/gtk.h>
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#endif
 #endif
 
 #ifdef __linux__
@@ -129,7 +135,7 @@
 #endif
 
 #ifndef VERSION
-#define VERSION "2.5.0"
+#define VERSION "2.6.0"
 #endif
 #define PROGRAM_NAME "UnixImage"
 #define MAX_DEVICES 64
@@ -137,7 +143,6 @@
 #define DEFAULT_BLOCK_SIZE (8 * 1024 * 1024)
 #define MIN_BLOCK_SIZE (512)
 #define MAX_BLOCK_SIZE (64 * 1024 * 1024)
-#define COPY_BLOCK_SIZE (4 * 1024 * 1024)
 #define STATUS_UPDATE_NS 200000000L
 #define STATUS_CANCEL_OFFSET 4096
 /* Never open a predictable global temporary file as root. */
@@ -274,6 +279,7 @@ typedef struct {
     size_t block_size;
     int result;
     int status_seen;
+    int final_state;
     int status_descriptor;
     int cancel_requested;
     char target_identity[128];
@@ -331,11 +337,15 @@ typedef struct {
 } app_t;
 
 static app_t app;
+#ifndef CLI_MODE
+static GtkApplication *gui_application;
+#endif
 static char app_exe_path[MAX_PATH_LEN];
 static char status_file_path[MAX_PATH_LEN];
 static int status_fd = -1;
 static int cli_force_windows = 0, cli_force_raw = 0;
 static const char *cli_expected_target = NULL, *cli_expected_image = NULL;
+static const char *cli_windows_tool_path = NULL;
 static volatile sig_atomic_t signal_received = 0;
 
 void log_message(const char *level, const char *fmt, ...) {
@@ -748,7 +758,8 @@ static void remember_executable_path(const char *arg0) {
  * Never trust a sudo caller's PATH for root-owned disk operations. */
 static const char *const command_dirs[] = {
     "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/usr/local/sbin", "/usr/local/bin",
-    "/usr/pkg/sbin", "/usr/pkg/bin", "/opt/local/sbin", "/opt/local/bin", NULL
+    "/usr/pkg/sbin", "/usr/pkg/bin", "/opt/local/sbin", "/opt/local/bin",
+    "/usr/X11R6/bin", "/usr/X11R7/bin", NULL
 };
 static int root_owned_executable(const char *path) {
     char resolved[PATH_MAX];
@@ -1068,6 +1079,16 @@ static int buffer_contains_ascii_ci(const unsigned char *haystack, size_t haysta
                 if (c != (unsigned char)needle[j]) break;
             }
             if (j == needle_len) return 1;
+            /* Joliet and UDF may encode identifiers as UTF-16. Check the
+             * interleaved ASCII bytes as well as ordinary ISO identifiers. */
+            if ((size_t)(haystack + haystack_len - match) >= 2 * needle_len - 1) {
+                for (j = 1; j < needle_len; ++j) {
+                    unsigned char c = match[2 * j];
+                    if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+                    if (match[2 * j - 1] != 0 || c != (unsigned char)needle[j]) break;
+                }
+                if (j == needle_len) return 1;
+            }
             cursor = match + 1;
         }
     }
@@ -1079,12 +1100,22 @@ static int is_windows_image(int fd, int (*cancelled)(void *), void *cancel_data)
     const size_t chunk = 1u << 20;
     const size_t overlap = 64;
     const uint64_t limit = 64ULL << 20;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) return -1;
+    uint64_t file_size = (uint64_t)st.st_size;
     unsigned char *buf = malloc(chunk + overlap);
     if (!buf) return -1;
     size_t carry = 0;
     uint64_t done = 0;
     int boot_wim = 0, install_image = 0, boot_info = 0;
-    while (done < limit) {
+    int tail = 0;
+    while (done < file_size) {
+        if (!tail && done >= limit) {
+            if (file_size <= limit) break;
+            uint64_t tail_start = file_size > (16ULL << 20) ? file_size - (16ULL << 20) : 0;
+            if (tail_start > done) { done = tail_start; carry = 0; }
+            tail = 1;
+        }
         if (cancelled && cancelled(cancel_data)) { free(buf); errno = ECANCELED; return -1; }
         ssize_t n = pread(fd, buf + carry, chunk, (off_t)done);
         if (n < 0) {
@@ -1095,7 +1126,8 @@ static int is_windows_image(int fd, int (*cancelled)(void *), void *cancel_data)
         size_t len = carry + (size_t)n;
         if (!boot_wim) boot_wim = buffer_contains_ascii_ci(buf, len, "boot.wim");
         if (!install_image) install_image = buffer_contains_ascii_ci(buf, len, "install.wim") ||
-                                             buffer_contains_ascii_ci(buf, len, "install.esd");
+                                             buffer_contains_ascii_ci(buf, len, "install.esd") ||
+                                             buffer_contains_ascii_ci(buf, len, "install.swm");
         if (!boot_info) boot_info = buffer_contains_ascii_ci(buf, len, "bootmgr") ||
                                    buffer_contains_ascii_ci(buf, len, "bootx64.efi") ||
                                    buffer_contains_ascii_ci(buf, len, "bootaa64.efi") ||
@@ -1182,108 +1214,6 @@ static void set_write_error(write_context_t *ctx, int error, const char *operati
 }
 
 #if defined(__linux__)
-static uint64_t get_device_size(const char *path);
-static int UI_UNUSED unmount_device(const char *device);
-static int write_chunk_full(int fd, const unsigned char *buffer, size_t length,
-                            size_t io_limit, write_context_t *ctx);
-static int flush_disk(int fd);
-static void start_transfer_progress(write_context_t *ctx, write_state_t state);
-static void report_transfer_progress(write_context_t *ctx, uint64_t done, int verifying, int force);
-
-static int check_tool(const char *tool) {
-    char path[PATH_MAX];
-    return trusted_command(tool, path, sizeof(path)) == 0;
-}
-
-static int check_required_tools(void) {
-    const char *required[] = {
-        "parted", "mkfs.vfat", "mount", "umount", "losetup", NULL
-    };
-
-    int missing = 0;
-    for (int i = 0; required[i]; i++) {
-        if (!check_tool(required[i])) {
-            log_message("ERROR", "Missing required tool: %s", required[i]);
-            missing++;
-        }
-    }
-
-    if (!check_tool("wimlib-imagex") && !check_tool("wimsplit")) {
-        log_message("WARNING", "wimlib-imagex/wimsplit not found; Windows ISOs with install.wim > 4 GiB will fail");
-    }
-
-    return missing == 0 ? 0 : -1;
-}
-
-static int run_cmdv(const char *const argv[]) {
-    char rendered[2048];
-    rendered[0] = '\0';
-
-    for (int i = 0; argv[i]; i++) {
-        if (i) strncat(rendered, " ", sizeof(rendered) - strlen(rendered) - 1);
-        strncat(rendered, argv[i], sizeof(rendered) - strlen(rendered) - 1);
-    }
-    log_message("INFO", "RUN: %s", rendered);
-
-    char cmd_path[PATH_MAX];
-    if (trusted_command(argv[0], cmd_path, sizeof(cmd_path)) != 0) {
-        log_message("ERROR", "Untrusted or missing command: %s", argv[0]);
-        return -1;
-    }
-    pid_t pid;
-    if (spawn_redirected(cmd_path, argv, trusted_env, -1, -1, -1, &pid) != 0) {
-        log_message("ERROR", "Cannot launch %s: %s", argv[0], strerror(errno));
-        return -1;
-    }
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno == EINTR) continue;
-        log_message("ERROR", "waitpid failed: %s", strerror(errno));
-        return -1;
-    }
-
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        log_message("ERROR", "Command failed (%d): %s",
-                    WIFEXITED(status) ? WEXITSTATUS(status) : -1, rendered);
-        return -1;
-    }
-
-    return 0;
-}
-
-static int mkdir_p(const char *path, mode_t mode) {
-    char tmp[MAX_PATH_LEN];
-    snprintf(tmp, sizeof(tmp), "%s", path);
-
-    size_t len = strlen(tmp);
-    if (len == 0) return -1;
-    if (tmp[len - 1] == '/') tmp[len - 1] = '\0';
-
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -1;
-            *p = '/';
-        }
-    }
-
-    if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -1;
-    return 0;
-}
-
-static void partition_path_linux(const char *device, int partno, char *out, size_t out_len) {
-    size_t len = strlen(device);
-    int needs_p = len > 0 && isdigit((unsigned char)device[len - 1]);
-    if (len >= out_len || out_len - len < 4 || partno < 1 || partno > 9) {
-        if (out_len) out[0] = '\0';
-        return;
-    }
-    memcpy(out, device, len);
-    int suffix = snprintf(out + len, out_len - len, "%s%d", needs_p ? "p" : "", partno);
-    if (suffix < 0 || (size_t)suffix >= out_len - len) out[0] = '\0';
-}
-
 static int mount_source_matches_device_linux(const char *device, const char *source) {
     if (!source || !*source) return 0;
     if (strcmp(source, device) == 0) return 1;
@@ -1530,7 +1460,7 @@ static int unmount_device_linux_deep(const char *device) {
         }
         if (best == count) break;
         const char *args[] = {"umount", "--", mountpoints[best], NULL};
-        if (run_cmdv(args) != 0) failed = 1;
+        if (run_program_quiet(args) != 0) failed = 1;
         free(mountpoints[best]);
         mountpoints[best] = NULL;
     }
@@ -1549,643 +1479,6 @@ static int unmount_device_linux_deep(const char *device) {
     return failed ? -1 : 0;
 }
 
-static int reread_partition_table_linux(const char *device) {
-    int fd = open(device, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        int result = ioctl(fd, BLKRRPART);
-        close(fd);
-        if (result == 0) return 0;
-    }
-    const char *partprobe[] = {"partprobe", device, NULL};
-    const char *blockdev[] = {"blockdev", "--rereadpt", device, NULL};
-    if (check_tool("partprobe") && run_cmdv(partprobe) == 0) return 0;
-    if (check_tool("blockdev") && run_cmdv(blockdev) == 0) return 0;
-    return -1;
-}
-
-static int wait_for_partition_linux(const char *partition) {
-    for (int i = 0; i < 50; i++) {
-        if (write_cancelled(&app.ctx)) return -1;
-        if (access(partition, F_OK) == 0) return 0;
-        usleep(100000);
-    }
-    log_message("ERROR", "Partition did not appear: %s", partition);
-    return -1;
-}
-
-static int wipe_device_linux(const char *device) {
-    log_message("INFO", "Wiping device signatures: %s", device);
-    int fd = open(device, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_EXCL);
-    if (fd < 0) {
-        log_message("ERROR", "Cannot open device for wiping: %s", strerror(errno));
-        return -1;
-    }
-
-    const size_t wipe_size = 1024 * 1024;
-    unsigned char *zeros = calloc(1, wipe_size);
-    uint64_t size = 0;
-    struct stat st;
-    int rc = -1;
-    if (zeros && fstat(fd, &st) == 0 && S_ISBLK(st.st_mode) &&
-        (uint64_t)st.st_ino == app.selected_device->node_inode &&
-        (uint64_t)st.st_rdev == app.selected_device->node_rdev &&
-        ioctl(fd, BLKGETSIZE64, &size) == 0 && size == app.selected_device->size &&
-        size >= 2 * wipe_size &&
-        write_chunk_full(fd, zeros, wipe_size, wipe_size, &app.ctx) == 0 &&
-        lseek(fd, (off_t)(size - wipe_size), SEEK_SET) >= 0 &&
-        write_chunk_full(fd, zeros, wipe_size, wipe_size, &app.ctx) == 0 &&
-        flush_disk(fd) == 0) rc = 0;
-    free(zeros);
-    if (close(fd) != 0) rc = -1;
-    return rc;
-}
-
-static int create_windows_fat32_partition(const char *device, partition_scheme_t scheme,
-                                          char *partition_out, size_t partition_out_len) {
-    partition_path_linux(device, 1, partition_out, partition_out_len);
-    if (!partition_out[0]) return -1;
-
-    if (scheme == PARTscheme_GPT) {
-        const char *mklabel[] = {"parted", "-s", device, "mklabel", "gpt", NULL};
-        const char *mkpart[] = {"parted", "-s", device, "mkpart", "ESP", "fat32", "1MiB", "100%", NULL};
-        const char *esp[] = {"parted", "-s", device, "set", "1", "esp", "on", NULL};
-        const char *boot[] = {"parted", "-s", device, "set", "1", "boot", "on", NULL};
-
-        if (run_cmdv(mklabel) != 0) return -1;
-        if (run_cmdv(mkpart) != 0) return -1;
-        if (run_cmdv(esp) != 0 || run_cmdv(boot) != 0) return -1;
-    } else {
-        const char *mklabel[] = {"parted", "-s", device, "mklabel", "msdos", NULL};
-        const char *mkpart[] = {"parted", "-s", device, "mkpart", "primary", "fat32", "1MiB", "100%", NULL};
-        const char *boot[] = {"parted", "-s", device, "set", "1", "boot", "on", NULL};
-        const char *lba[] = {"parted", "-s", device, "set", "1", "lba", "on", NULL};
-
-        if (run_cmdv(mklabel) != 0) return -1;
-        if (run_cmdv(mkpart) != 0) return -1;
-        if (run_cmdv(boot) != 0 || run_cmdv(lba) != 0) return -1;
-    }
-
-    reread_partition_table_linux(device);
-    return wait_for_partition_linux(partition_out);
-}
-
-static int format_partition(const char *partition, const char *fs_type, const char *label) {
-    log_message("INFO", "Formatting %s as %s (label: %s)", partition, fs_type, label);
-
-    if (strcmp(fs_type, "fat32") == 0 || strcmp(fs_type, "vfat") == 0) {
-        const char *argv[] = {"mkfs.vfat", "-F", "32", "-n", label, partition, NULL};
-        return run_cmdv(argv);
-    }
-
-    if (strcmp(fs_type, "ntfs") == 0) {
-        if (!check_tool("mkfs.ntfs")) {
-            log_message("ERROR", "mkfs.ntfs is not installed");
-            return -1;
-        }
-        const char *argv[] = {"mkfs.ntfs", "-f", "-L", label, partition, NULL};
-        return run_cmdv(argv);
-    }
-
-    log_message("ERROR", "Unsupported filesystem: %s", fs_type);
-    return -1;
-}
-
-static int mount_iso_linux(const char *iso_path, char *loop_dev, char *mount_point) {
-    log_message("INFO", "Mounting ISO: %s", iso_path);
-
-    if (mkdir_p(mount_point, 0755) != 0) {
-        log_message("ERROR", "Failed to create mount point %s: %s", mount_point, strerror(errno));
-        return -1;
-    }
-
-    const char *losetup[] = {"losetup", "--find", "--show", "--read-only", "--nooverlap", "--", iso_path, NULL};
-    if (run_cmdv_capture(losetup, loop_dev, MAX_PATH_LEN) != 0 || strncmp(loop_dev, "/dev/", 5) != 0) {
-        log_message("ERROR", "Failed to allocate loop device for ISO");
-        return -1;
-    }
-
-    const char *mount_args[] = {"mount", "-o", "ro,nosuid,nodev,noexec", loop_dev, mount_point, NULL};
-    if (run_cmdv(mount_args) != 0) {
-        const char *detach[] = {"losetup", "-d", loop_dev, NULL};
-        run_cmdv(detach);
-        loop_dev[0] = '\0';
-        return -1;
-    }
-
-    log_message("INFO", "ISO mounted at %s using %s", mount_point, loop_dev);
-    return 0;
-}
-
-static int unmount_iso_linux(const char *loop_dev, const char *mount_point) {
-    log_message("INFO", "Unmounting ISO from %s", mount_point);
-    int rc = 0;
-    if (mount_point && *mount_point) {
-        const char *umount_args[] = {"umount", mount_point, NULL};
-        if (run_cmdv(umount_args) != 0) rc = -1;
-        if (rmdir(mount_point) != 0) rc = -1;
-    }
-    if (loop_dev && *loop_dev) {
-        const char *detach[] = {"losetup", "-d", loop_dev, NULL};
-        if (run_cmdv(detach) != 0) rc = -1;
-    }
-    return rc;
-}
-
-static int mount_partition_linux_rw(const char *partition, const char *mount_point, int readonly) {
-    if (mkdir_p(mount_point, 0755) != 0) {
-        log_message("ERROR", "Failed to create mount point %s: %s", mount_point, strerror(errno));
-        return -1;
-    }
-
-    const char *opts = readonly ? "ro,nosuid,nodev,noexec" : "rw,nosuid,nodev,noexec";
-    const char *argv[] = {"mount", "-o", opts, partition, mount_point, NULL};
-    return run_cmdv(argv);
-}
-
-static char *join_path(const char *dir, const char *name) {
-    size_t dir_len = strlen(dir), name_len = strlen(name);
-    if (dir_len > MAX_PATH_LEN - 2 || name_len > MAX_PATH_LEN - 2 - dir_len) {
-        errno = ENAMETOOLONG;
-        return NULL;
-    }
-    size_t length = dir_len + name_len + 2;
-    char *path = malloc(length);
-    if (path) {
-        memcpy(path, dir, dir_len);
-        path[dir_len] = '/';
-        memcpy(path + dir_len + 1, name, name_len + 1);
-    }
-    return path;
-}
-
-static int count_bytes_in_dir_excluding(const char *dir, const char *skip_path,
-                                        uint64_t *total, write_context_t *ctx) {
-    DIR *d = opendir(dir);
-    if (!d) return -1;
-    int rc = 0;
-    for (;;) {
-        if (write_cancelled(ctx)) { errno = ECANCELED; rc = -1; break; }
-        errno = 0;
-        struct dirent *entry = readdir(d);
-        if (!entry) { if (errno) rc = -1; break; }
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        char *path = join_path(dir, entry->d_name);
-        if (!path) { rc = -1; break; }
-        if (skip_path && !strcmp(path, skip_path)) { free(path); continue; }
-        struct stat st;
-        if (lstat(path, &st) != 0) rc = -1;
-        else if (S_ISDIR(st.st_mode)) rc = count_bytes_in_dir_excluding(path, skip_path, total, ctx);
-        else if (S_ISREG(st.st_mode)) {
-            if (st.st_size < 0 || (uint64_t)st.st_size > UINT64_MAX - *total) { errno = EOVERFLOW; rc = -1; }
-            else *total += (uint64_t)st.st_size;
-        }
-        free(path);
-        if (rc != 0) break;
-    }
-    closedir(d);
-    return rc;
-}
-
-static int copy_file_stream(const char *src, const char *dst, write_context_t *ctx,
-                            unsigned char *buf, uint64_t *copied) {
-    int in = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (in < 0) return -1;
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
-    if (out < 0) { close(in); return -1; }
-    int rc = 0;
-    for (;;) {
-        if (write_cancelled(ctx)) { rc = -2; break; }
-        ssize_t n = read(in, buf, COPY_BLOCK_SIZE);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) { rc = -1; break; }
-        if (!n) break;
-        if (write_chunk_full(out, buf, (size_t)n, COPY_BLOCK_SIZE, ctx) != 0) {
-            rc = write_cancelled(ctx) ? -2 : -1;
-            break;
-        }
-        uint64_t previous = *copied;
-        *copied += (uint64_t)n;
-        if (ctx->sync_writes && *copied / (256ULL * 1024 * 1024) !=
-            previous / (256ULL * 1024 * 1024) && syncfs(out) != 0) {
-            rc = -1;
-            break;
-        }
-        report_transfer_progress(ctx, *copied, 0, 0);
-    }
-    if (close(in) != 0 && rc == 0) rc = -1;
-    if (close(out) != 0 && rc == 0) rc = -1;
-    if (rc == -1) log_message("ERROR", "File copy failed for %s", dst);
-    return rc;
-}
-
-static int copy_tree_excluding(const char *src, const char *dst, const char *skip_path,
-                               write_context_t *ctx, unsigned char *buffer, uint64_t *copied) {
-    if (write_cancelled(ctx)) return -2;
-    if (skip_path && !strcmp(src, skip_path)) return 0;
-    struct stat st;
-    if (lstat(src, &st) != 0) return -1;
-    if (S_ISREG(st.st_mode)) return copy_file_stream(src, dst, ctx, buffer, copied);
-    if (!S_ISDIR(st.st_mode)) return 0;
-    if (mkdir_p(dst, 0755) != 0) return -1;
-    DIR *dir = opendir(src);
-    if (!dir) return -1;
-    int rc = 0;
-    for (;;) {
-        errno = 0;
-        struct dirent *entry = readdir(dir);
-        if (!entry) { if (errno) rc = -1; break; }
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        char *source_path = join_path(src, entry->d_name);
-        char *target_path = join_path(dst, entry->d_name);
-        if (!source_path || !target_path) rc = -1;
-        else rc = copy_tree_excluding(source_path, target_path, skip_path, ctx, buffer, copied);
-        free(source_path);
-        free(target_path);
-        if (rc != 0) break;
-    }
-    closedir(dir);
-    return rc;
-}
-
-static int find_first_existing(char out[MAX_PATH_LEN], const char *base, const char *const names[]) {
-    char root[MAX_PATH_LEN];
-    if (!realpath(base, root)) { out[0] = '\0'; return -1; }
-    size_t root_len = strlen(root);
-    for (int i = 0; names[i]; i++) {
-        if (snprintf(out, MAX_PATH_LEN, "%s/%s", base, names[i]) >= MAX_PATH_LEN) continue;
-        char resolved[MAX_PATH_LEN];
-        if (!realpath(out, resolved)) continue;
-        if (strncmp(resolved, root, root_len) != 0 || resolved[root_len] != '/') continue;
-        struct stat st;
-        if (lstat(out, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink >= 1)
-            return 0;
-    }
-    out[0] = '\0';
-    return -1;
-}
-
-static int get_install_image(const char *iso_mount, char out[MAX_PATH_LEN], int *is_wim,
-                             uint64_t *size_out) {
-    const char *const install_wim_names[] = {
-        "sources/install.wim", "sources/INSTALL.WIM", "SOURCES/INSTALL.WIM", NULL
-    };
-    const char *const install_esd_names[] = {
-        "sources/install.esd", "sources/INSTALL.ESD", "SOURCES/INSTALL.ESD", NULL
-    };
-
-    struct stat st;
-    if (find_first_existing(out, iso_mount, install_wim_names) == 0 && lstat(out, &st) == 0 && S_ISREG(st.st_mode)) {
-        *is_wim = 1;
-        *size_out = (uint64_t)st.st_size;
-        return 0;
-    }
-
-    if (find_first_existing(out, iso_mount, install_esd_names) == 0 && lstat(out, &st) == 0 && S_ISREG(st.st_mode)) {
-        *is_wim = 0;
-        *size_out = (uint64_t)st.st_size;
-        return 0;
-    }
-
-    return -1;
-}
-
-static int validate_windows_iso_mount(const char *mount_point) {
-    char path[MAX_PATH_LEN];
-
-    const char *const boot_wim_names[] = {
-        "sources/boot.wim", "sources/BOOT.WIM", "SOURCES/BOOT.WIM", NULL
-    };
-    const char *const bootmgr_names[] = {
-        "bootmgr", "BOOTMGR", NULL
-    };
-    const char *const efi_boot_names[] = {
-        "efi/boot/bootx64.efi", "efi/Boot/bootx64.efi", "EFI/BOOT/BOOTX64.EFI",
-        "efi/boot/bootaa64.efi", "efi/Boot/bootaa64.efi", "EFI/BOOT/BOOTAA64.EFI",
-        "efi/boot/bootia32.efi", "efi/Boot/bootia32.efi", "EFI/BOOT/BOOTIA32.EFI", NULL
-    };
-
-    if (find_first_existing(path, mount_point, boot_wim_names) != 0) {
-        log_message("ERROR", "Invalid Windows ISO: sources/boot.wim is missing");
-        return -1;
-    }
-
-    int is_wim = 0;
-    uint64_t install_size = 0;
-    if (get_install_image(mount_point, path, &is_wim, &install_size) != 0) {
-        log_message("ERROR", "Invalid Windows ISO: sources/install.wim or install.esd is missing");
-        return -1;
-    }
-
-    if (find_first_existing(path, mount_point, bootmgr_names) != 0) {
-        log_message("WARNING", "bootmgr not found at ISO root");
-    }
-
-    if (find_first_existing(path, mount_point, efi_boot_names) != 0) {
-        log_message("WARNING", "EFI bootloader not found; USB may not boot in UEFI mode");
-    }
-
-    return 0;
-}
-
-static int validate_usb_contents(const char *mount_point) {
-    char path[MAX_PATH_LEN];
-    int errors = 0;
-
-    const char *const boot_wim_names[] = {
-        "sources/boot.wim", "sources/BOOT.WIM", "SOURCES/BOOT.WIM", NULL
-    };
-    const char *const install_names[] = {
-        "sources/install.wim", "sources/INSTALL.WIM", "SOURCES/INSTALL.WIM",
-        "sources/install.esd", "sources/INSTALL.ESD", "SOURCES/INSTALL.ESD",
-        "sources/install.swm", "sources/INSTALL.SWM", "SOURCES/INSTALL.SWM", NULL
-    };
-    const char *const efi_names[] = {
-        "efi/boot/bootx64.efi", "efi/Boot/bootx64.efi", "EFI/BOOT/BOOTX64.EFI",
-        "efi/boot/bootaa64.efi", "efi/Boot/bootaa64.efi", "EFI/BOOT/BOOTAA64.EFI",
-        "efi/boot/bootia32.efi", "efi/Boot/bootia32.efi", "EFI/BOOT/BOOTIA32.EFI", NULL
-    };
-    const char *const setup_names[] = {
-        "setup.exe", "SETUP.EXE", "sources/setup.exe", "SOURCES/SETUP.EXE", NULL
-    };
-
-    log_message("INFO", "=== USB Validation ===");
-
-    if (find_first_existing(path, mount_point, efi_names) == 0) {
-        log_message("INFO", "[OK] UEFI bootloader present");
-    } else {
-        log_message("ERROR", "[FAIL] UEFI bootloader missing");
-        errors++;
-    }
-
-    if (find_first_existing(path, mount_point, boot_wim_names) == 0) {
-        log_message("INFO", "[OK] sources/boot.wim present");
-    } else {
-        log_message("ERROR", "[FAIL] sources/boot.wim missing");
-        errors++;
-    }
-
-    if (find_first_existing(path, mount_point, install_names) == 0) {
-        log_message("INFO", "[OK] Installation image present");
-    } else {
-        log_message("ERROR", "[FAIL] install.wim/install.esd/install.swm missing");
-        errors++;
-    }
-
-    if (find_first_existing(path, mount_point, setup_names) == 0) {
-        log_message("INFO", "[OK] Windows setup present");
-    } else {
-        log_message("WARNING", "setup.exe was not found where expected");
-    }
-
-    log_message("INFO", "=== Validation %s ===", errors == 0 ? "PASSED" : "FAILED");
-    return errors;
-}
-
-static int split_wim_to_usb(const char *wim_source, const char *usb_mount) {
-    char swm_dest[MAX_PATH_LEN];
-    snprintf(swm_dest, sizeof(swm_dest), "%s/sources/install.swm", usb_mount);
-
-    unlink(swm_dest);
-
-    if (check_tool("wimlib-imagex")) {
-        const char *argv[] = {"wimlib-imagex", "split", wim_source, swm_dest, "3800", NULL};
-        return run_cmdv(argv);
-    }
-
-    if (check_tool("wimsplit")) {
-        const char *argv[] = {"wimsplit", wim_source, swm_dest, "3800", NULL};
-        return run_cmdv(argv);
-    }
-
-    log_message("ERROR", "No WIM splitting tool available");
-    return -1;
-}
-
-static int windows_usb_write(const char *iso_path, const char *device_path, write_context_t *ctx) {
-    log_message("INFO", "Starting Windows USB creation: %s -> %s", iso_path, device_path);
-
-    char iso_mount_template[] = "/tmp/uniximage-iso-XXXXXX";
-    char usb_mount_template[] = "/tmp/uniximage-usb-XXXXXX";
-    char *iso_mount = mkdtemp(iso_mount_template);
-    char *usb_mount = mkdtemp(usb_mount_template);
-
-    char loop_dev[MAX_PATH_LEN] = "";
-    char data_partition[MAX_PATH_LEN] = "";
-    char install_image[MAX_PATH_LEN] = "";
-    int install_is_wim = 0;
-    uint64_t install_size = 0;
-    int usb_mounted = 0;
-    int iso_mounted = 0;
-    unsigned char *copy_buffer = NULL;
-    int rc = -1;
-
-    if (!iso_mount || !usb_mount) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Failed to create temporary mount directories");
-        if (iso_mount) rmdir(iso_mount);
-        if (usb_mount) rmdir(usb_mount);
-        return -1;
-    }
-
-
-    if (check_required_tools() != 0) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Missing required system tools");
-        goto cleanup;
-    }
-
-    set_write_status(ctx, STATE_PREPARING, 0.0, "Mounting and checking Windows ISO...");
-
-    if (mount_iso_linux(iso_path, loop_dev, iso_mount) != 0) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Failed to mount Windows ISO");
-        goto cleanup;
-    }
-    iso_mounted = 1;
-
-    if (validate_windows_iso_mount(iso_mount) != 0) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Not a valid Windows installer ISO");
-        goto cleanup;
-    }
-
-    if (get_install_image(iso_mount, install_image, &install_is_wim, &install_size) != 0) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Cannot find Windows install image");
-        goto cleanup;
-    }
-
-    int needs_split = install_is_wim && install_size > (4ULL * 1024ULL * 1024ULL * 1024ULL - 1ULL);
-    if (!install_is_wim && install_size > (4ULL * 1024ULL * 1024ULL * 1024ULL - 1ULL)) {
-        set_write_status(ctx, STATE_ERROR, -1.0,
-                         "install.esd is larger than FAT32 allows; use an ISO with WIM or a smaller ESD");
-        goto cleanup;
-    }
-
-    if (needs_split && !check_tool("wimlib-imagex") && !check_tool("wimsplit")) {
-        set_write_status(ctx, STATE_ERROR, -1.0,
-                         "install.wim > 4 GiB; install wimlib-imagex/wimtools for splitting");
-        goto cleanup;
-    }
-
-    const char *skip_path = needs_split ? install_image : NULL;
-    uint64_t bytes_to_copy = 0;
-    if (count_bytes_in_dir_excluding(iso_mount, skip_path, &bytes_to_copy, ctx) != 0 ||
-        (needs_split && install_size > UINT64_MAX - bytes_to_copy)) {
-        set_write_status(ctx, STATE_ERROR, -1, "Cannot calculate Windows installer size");
-        goto cleanup;
-    }
-    pthread_mutex_lock(&app.mutex);
-    ctx->bytes_total = bytes_to_copy + (needs_split ? install_size : 0);
-    ctx->bytes_written = 0;
-    pthread_mutex_unlock(&app.mutex);
-#ifdef CLOCK_MONOTONIC
-    clock_gettime(CLOCK_MONOTONIC, &ctx->mono_start);
-    ctx->mono_last_status = ctx->mono_start;
-#endif
-
-    uint64_t dev_size = get_device_size(device_path);
-    if (dev_size == 0) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Cannot read target device size");
-        goto cleanup;
-    }
-
-    uint64_t safety_slack = 128ULL * 1024ULL * 1024ULL;
-    if (ctx->bytes_total > dev_size || safety_slack > dev_size - ctx->bytes_total) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Target USB is too small for this Windows ISO");
-        goto cleanup;
-    }
-
-    if (write_cancelled(ctx)) goto cleanup;
-    copy_buffer = malloc(COPY_BLOCK_SIZE);
-    if (!copy_buffer) {
-        set_write_status(ctx, STATE_ERROR, -1, "Cannot allocate file copy buffer");
-        goto cleanup;
-    }
-    set_write_status(ctx, STATE_UNMOUNTING, 2.0, "Unmounting target USB...");
-    if (unmount_device_linux_deep(device_path) != 0) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Could not unmount all target filesystems (device busy)");
-        goto cleanup;
-    }
-
-    if (write_cancelled(ctx)) goto cleanup;
-    struct stat before_wipe;
-    if (target_has_critical_mount_linux(device_path) || stat(device_path, &before_wipe) != 0 ||
-        (uint64_t)before_wipe.st_ino != app.selected_device->node_inode ||
-        (uint64_t)before_wipe.st_rdev != app.selected_device->node_rdev ||
-        get_device_size(device_path) != app.selected_device->size) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Target device changed or became active");
-        goto cleanup;
-    }
-    set_write_status(ctx, STATE_UNMOUNTING, 4.0, "Wiping target USB...");
-    if (wipe_device_linux(device_path) != 0) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Failed to wipe target USB");
-        goto cleanup;
-    }
-
-    if (write_cancelled(ctx)) goto cleanup;
-    set_write_status(ctx, STATE_PREPARING, 8.0, "Creating Windows USB partition...");
-    partition_scheme_t scheme = ctx->partition_scheme == PARTscheme_GPT ? PARTscheme_GPT : PARTscheme_MBR;
-    if (create_windows_fat32_partition(device_path, scheme, data_partition, sizeof(data_partition)) != 0) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Failed to create FAT32 partition");
-        goto cleanup;
-    }
-
-    if (write_cancelled(ctx)) goto cleanup;
-    set_write_status(ctx, STATE_PREPARING, 12.0, "Formatting as FAT32...");
-    if (format_partition(data_partition, "fat32", "WINUSB") != 0) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Failed to format FAT32 partition");
-        goto cleanup;
-    }
-
-    reread_partition_table_linux(device_path);
-
-    set_write_status(ctx, STATE_WRITING, 15.0, "Mounting USB partition...");
-    if (mount_partition_linux_rw(data_partition, usb_mount, 0) != 0) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Failed to mount USB partition");
-        goto cleanup;
-    }
-    usb_mounted = 1;
-
-    start_transfer_progress(ctx, STATE_WRITING);
-    uint64_t copied = 0;
-    int copy_rc = copy_tree_excluding(iso_mount, usb_mount, skip_path, ctx, copy_buffer, &copied);
-    report_transfer_progress(ctx, copied, 0, 1);
-    if (copy_rc == -2) {
-        set_write_status(ctx, STATE_CANCELLED, -1.0, "Cancelled");
-        goto cleanup;
-    }
-    if (copy_rc != 0) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "File copy failed");
-        goto cleanup;
-    }
-
-    if (write_cancelled(ctx)) goto cleanup;
-    if (needs_split) {
-        set_write_status(ctx, STATE_WRITING, ctx->progress, "Splitting install.wim for FAT32...");
-        if (split_wim_to_usb(install_image, usb_mount) != 0) {
-            set_write_status(ctx, STATE_ERROR, -1.0, "WIM split failed");
-            goto cleanup;
-        }
-
-        char swm_check[MAX_PATH_LEN];
-        snprintf(swm_check, sizeof(swm_check), "%s/sources/install.swm", usb_mount);
-        if (access(swm_check, F_OK) != 0) {
-            set_write_status(ctx, STATE_ERROR, -1.0, "WIM split did not create install.swm");
-            goto cleanup;
-        }
-    }
-
-    if (write_cancelled(ctx)) goto cleanup;
-    set_write_status(ctx, STATE_SYNCING, 98.0, "Syncing USB...");
-    int mount_fd = open(usb_mount, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (mount_fd >= 0) {
-        if (syncfs(mount_fd) != 0) {
-            int saved_errno = errno;
-            close(mount_fd);
-            set_write_status(ctx, STATE_ERROR, -1.0, "Device flush failed: %s", strerror(saved_errno));
-            goto cleanup;
-        }
-        close(mount_fd);
-    } else {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Cannot open Windows USB for final sync");
-        goto cleanup;
-    }
-
-    set_write_status(ctx, STATE_VERIFYING, 99.0, "Validating USB contents...");
-    if (validate_usb_contents(usb_mount) != 0) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "USB validation failed");
-        goto cleanup;
-    }
-
-    rc = 0;
-
-cleanup:
-    free(copy_buffer);
-    if (usb_mounted) {
-        const char *umount_usb[] = {"umount", usb_mount, NULL};
-        if (run_cmdv(umount_usb) != 0) {
-            rc = -1; set_write_status(ctx, STATE_ERROR, -1.0, "Failed to unmount Windows USB safely");
-        }
-    }
-    if (iso_mounted) {
-        if (unmount_iso_linux(loop_dev, iso_mount) != 0) {
-            rc = -1;
-            set_write_status(ctx, STATE_ERROR, -1.0, "Failed to detach mounted ISO");
-        }
-    } else {
-        if (loop_dev[0]) {
-            const char *detach[] = {"losetup", "-d", loop_dev, NULL};
-            run_cmdv(detach);
-        }
-        if (iso_mount) rmdir(iso_mount);
-    }
-
-    if (usb_mount) rmdir(usb_mount);
-
-    if (write_cancelled(ctx)) { rc = -1; set_write_status(ctx, STATE_CANCELLED, -1, "Cancelled"); }
-    if (rc == 0) set_write_status(ctx, STATE_COMPLETE, 100.0, "Complete! Windows USB is ready.");
-    if (rc != 0 && ctx->state != STATE_ERROR && ctx->state != STATE_CANCELLED) {
-        set_write_status(ctx, STATE_ERROR, -1.0, "Windows USB creation failed");
-    }
-
-    return rc;
-}
 #endif
 
 
@@ -2341,10 +1634,10 @@ int is_device_removable(const char *path) {
     char sysfs_path[512];
     char base_name[128];
     if (linux_block_name_from_path(path, base_name, sizeof(base_name)) != 0) return 0;
-    
-    snprintf(sysfs_path, sizeof(sysfs_path), 
+
+    snprintf(sysfs_path, sizeof(sysfs_path),
              "/sys/block/%s/removable", base_name);
-    
+
     FILE *f = fopen(sysfs_path, "r");
     if (f) {
         int removable = 0;
@@ -2906,11 +2199,7 @@ static int disk_writes_supported(void) {
 }
 
 static int windows_mode_supported(void) {
-#if defined(__linux__)
-    return 1;
-#else
-    return 0;
-#endif
+    return disk_writes_supported();
 }
 
 /* For non-Linux systems, require a successful whole-disk unmount and verify
@@ -3501,7 +2790,7 @@ static void report_transfer_progress(write_context_t *ctx, uint64_t done, int ve
     if (ctx->bytes_total) {
         format_size(ctx->bytes_total, total_text, sizeof(total_text));
         snprintf(ctx->message, sizeof(ctx->message), "%s: %s / %s",
-                 verifying ? "Verifying" : ctx->mode == WRITE_MODE_WINDOWS ? "Copying files" : "Writing",
+                 verifying ? "Verifying" : ctx->mode == WRITE_MODE_WINDOWS ? "Writing installer" : "Writing",
                  done_text, total_text);
     } else {
         snprintf(ctx->message, sizeof(ctx->message), "Writing decompressed: %s", done_text);
@@ -3654,6 +2943,857 @@ static int target_matches_fd(int fd, const device_t *expected, uint32_t sector) 
     return 1;
 }
 
+/* Windows installation media uses the same UEFI FAT32 layout on every host.
+ * Prepare and validate a regular filesystem image before opening the USB disk.
+ * See Microsoft's USB installation guidance and UEFI 2.10 removable boot rules.
+ */
+#define WINDOWS_ALIGNMENT (1024ULL * 1024ULL)
+#define FAT32_MAX_FILE UINT32_MAX
+#define WINDOWS_WORKER_ARG "--prepare-windows-volume"
+
+typedef struct {
+    uint64_t bytes;
+    uint64_t entries;
+    int oversized;
+} windows_tree_size_t;
+
+typedef struct {
+    int fd;
+    uint64_t size;
+    struct stat identity;
+} windows_volume_t;
+
+static uint16_t read_le16(const unsigned char *p) { return (uint16_t)p[0] | (uint16_t)p[1] << 8; }
+static uint32_t read_le32(const unsigned char *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static int has_workspace_space(const char *path, uint64_t bytes) {
+    struct statvfs space;
+    if (statvfs(path, &space) != 0 || !space.f_frsize) return 0;
+    return (uint64_t)space.f_bavail >= bytes / space.f_frsize + (bytes % space.f_frsize != 0);
+}
+
+static int path_join(char out[MAX_PATH_LEN], const char *base, const char *name) {
+    int length = snprintf(out, MAX_PATH_LEN, "%s/%s", base, name);
+    return length > 0 && length < MAX_PATH_LEN ? 0 : -1;
+}
+
+/* Windows media uses case-insensitive filesystem names. Reject ambiguous paths
+ * and follow neither symlinks nor special files from an extracted ISO. */
+static int windows_child(char out[MAX_PATH_LEN], const char *directory, const char *name, int is_dir) {
+    DIR *dir = opendir(directory);
+    if (!dir) return -1;
+    int matches = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcasecmp(entry->d_name, name)) continue;
+        if (++matches > 1 || path_join(out, directory, entry->d_name) != 0) { matches = -1; break; }
+    }
+    closedir(dir);
+    struct stat st;
+    if (matches != 1 || lstat(out, &st) != 0 ||
+        (is_dir ? !S_ISDIR(st.st_mode) : (!S_ISREG(st.st_mode) || st.st_size <= 0))) return -1;
+    return 0;
+}
+
+/* PE/COFF machine and EFI application subsystem must agree with the UEFI
+ * removable-media filename. Firmware performs its own signature validation. */
+static int valid_efi_application(const char *path, uint16_t machine) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    unsigned char dos[64], pe[24 + 70];
+    int valid = 0;
+    if (pread(fd, dos, sizeof(dos), 0) == sizeof(dos) && !memcmp(dos, "MZ", 2)) {
+        uint32_t offset = read_le32(dos + 60);
+        if (offset >= sizeof(dos) && pread(fd, pe, sizeof(pe), (off_t)offset) == sizeof(pe) &&
+            !memcmp(pe, "PE\0\0", 4) && read_le16(pe + 4) == machine && read_le16(pe + 20) >= 70 &&
+            (read_le16(pe + 24) == 0x10b || read_le16(pe + 24) == 0x20b) &&
+            read_le16(pe + 24 + 68) == 10) valid = 1;
+    }
+    close(fd);
+    return valid;
+}
+
+static int read_wim_part(const char *path, unsigned char guid[16], unsigned *part, unsigned *total) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    unsigned char header[208];
+    ssize_t n = pread(fd, header, sizeof(header), 0);
+    close(fd);
+    if (n != sizeof(header) || memcmp(header, "MSWIM\0\0\0", 8) || read_le32(header + 8) < sizeof(header)) return -1;
+    memcpy(guid, header + 24, 16);
+    *part = read_le16(header + 40);
+    *total = read_le16(header + 42);
+    return *part && *total && *part <= *total ? 0 : -1;
+}
+
+static int valid_wim_parts(const char *sources, const char *install, int kind) {
+    unsigned char guid[16], other[16];
+    unsigned part, count;
+    if (read_wim_part(install, guid, &part, &count) || part != 1 || (kind != 2 && count != 1)) return 0;
+    for (unsigned i = 2; i <= count; ++i) {
+        char name[32], path[MAX_PATH_LEN];
+        unsigned actual, total;
+        snprintf(name, sizeof(name), "install%u.swm", i);
+        if (windows_child(path, sources, name, 0) || read_wim_part(path, other, &actual, &total) ||
+            actual != i || total != count || memcmp(guid, other, sizeof(guid))) return 0;
+    }
+    return 1;
+}
+
+static int windows_boot_files(const char *tree, char sources[MAX_PATH_LEN],
+                              char install[MAX_PATH_LEN], int *install_kind,
+                              char efi_name[32]) {
+    char efi[MAX_PATH_LEN], boot[MAX_PATH_LEN], path[MAX_PATH_LEN];
+    if (windows_child(sources, tree, "sources", 1) ||
+        windows_child(path, sources, "boot.wim", 0) || !valid_wim_parts(sources, path, 0) ||
+        windows_child(efi, tree, "efi", 1) || windows_child(boot, efi, "boot", 1)) return -1;
+    const char *loaders[] = {"bootx64.efi", "bootaa64.efi", "bootia32.efi", NULL};
+    const uint16_t machines[] = {0x8664, 0xaa64, 0x014c};
+    int found = 0;
+    for (int i = 0; loaders[i]; ++i) {
+        if (windows_child(path, boot, loaders[i], 0) == 0 && valid_efi_application(path, machines[i])) {
+            snprintf(efi_name, 32, "%s", loaders[i]);
+            found = 1;
+            break;
+        }
+    }
+    if (!found || (windows_child(path, tree, "setup.exe", 0) &&
+                   windows_child(path, sources, "setup.exe", 0))) return -1;
+    const char *images[] = {"install.wim", "install.esd", "install.swm", NULL};
+    found = 0;
+    for (int i = 0; images[i]; ++i) {
+        if (windows_child(path, sources, images[i], 0) != 0) continue;
+        if (found++) return -1;
+        snprintf(install, MAX_PATH_LEN, "%s", path);
+        *install_kind = i;
+    }
+    return found == 1 && valid_wim_parts(sources, install, *install_kind) ? 0 : -1;
+}
+
+static int valid_fat_name(const char *name) {
+    size_t len = strlen(name);
+    if (!len || name[len - 1] == ' ' || name[len - 1] == '.') return 0;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+        if (*p < 32 || strchr("\\/:*?\"<>|", *p)) return 0;
+    return 1;
+}
+
+static int windows_tree_size(const char *directory, const char *large_install,
+                             windows_tree_size_t *size, unsigned depth) {
+    if (depth > 64) { errno = ELOOP; return -1; }
+    DIR *dir = opendir(directory);
+    if (!dir) return -1;
+    struct dirent *entry;
+    int result = 0;
+    for (;;) {
+        errno = 0;
+        entry = readdir(dir);
+        if (!entry) { if (errno) result = -1; break; }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        char path[MAX_PATH_LEN];
+        struct stat st;
+        if (!valid_fat_name(entry->d_name) || path_join(path, directory, entry->d_name) ||
+            lstat(path, &st) != 0 || size->entries == UINT64_MAX) { result = -1; break; }
+        ++size->entries;
+        if (S_ISDIR(st.st_mode)) result = windows_tree_size(path, large_install, size, depth + 1);
+        else if (S_ISREG(st.st_mode) && st.st_size >= 0 && st.st_nlink == 1) {
+            uint64_t bytes = (uint64_t)st.st_size;
+            if (bytes > FAT32_MAX_FILE && (!large_install || strcmp(path, large_install))) size->oversized = 1;
+            if (bytes > UINT64_MAX - size->bytes) result = -1;
+            else size->bytes += bytes;
+        } else result = -1;
+        if (result) break;
+    }
+    closedir(dir);
+    return result;
+}
+
+/* These commands run only in the non-root preparation process. The regular
+ * package-manager directories cover Linux, the BSDs, MacPorts and Homebrew. */
+static int user_tool(const char *name, char out[PATH_MAX]) {
+    if (geteuid() == 0 || strchr(name, '/')) return -1;
+    const char *path = getenv("PATH");
+    if (path) {
+        do {
+            const char *end = strchr(path, ':');
+            size_t len = end ? (size_t)(end - path) : strlen(path);
+            if (len && len < PATH_MAX && path[0] == '/') {
+                int n = snprintf(out, PATH_MAX, "%.*s/%s", (int)len, path, name);
+                if (n > 0 && n < PATH_MAX && access(out, X_OK) == 0) return 0;
+            }
+            if (!end) break;
+            path = end + 1;
+        } while (1);
+    }
+    const char *extra[] = {"/opt/homebrew/bin", "/opt/local/bin", "/usr/pkg/bin", "/usr/local/bin",
+                           "/usr/local/lib/uniximage-gtk/bin", "/usr/bin", "/bin", NULL};
+    for (int i = 0; extra[i]; ++i) {
+        snprintf(out, PATH_MAX, "%s/%s", extra[i], name);
+        if (access(out, X_OK) == 0) return 0;
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0] == '/') {
+        int n = snprintf(out, PATH_MAX, "%s/.local/bin/%s", home, name);
+        if (n > 0 && n < PATH_MAX && access(out, X_OK) == 0) return 0;
+    }
+    return -1;
+}
+
+static int stage_command(const char *const argv[], int input, int silent) {
+    char executable[PATH_MAX];
+    if (user_tool(argv[0], executable)) { errno = ENOENT; return -1; }
+    int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (nullfd < 0) return -1;
+    extern char **environ;
+    pid_t pid;
+    int rc = spawn_redirected(executable, argv, environ, input >= 0 ? input : nullfd,
+                              silent ? nullfd : -1, -1, &pid);
+    close(nullfd);
+    if (rc) return -1;
+    int status;
+    while (waitpid(pid, &status, 0) < 0) { if (errno != EINTR) return -1; }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+static void stage_message(const char *message) {
+    printf("UnixImage stage: %s\n", message);
+    fflush(stdout);
+}
+
+static int stage_error(const char *message) {
+    stage_message(message);
+    return 1;
+}
+
+static int source_uses_udf(int fd) {
+    unsigned char descriptor[2048];
+    for (int block = 16; block < 256; ++block) {
+        if (pread(fd, descriptor, sizeof(descriptor), (off_t)block * 2048) != sizeof(descriptor)) break;
+        if (!memcmp(descriptor + 1, "NSR02", 5) || !memcmp(descriptor + 1, "NSR03", 5)) return 1;
+    }
+    return 0;
+}
+
+/* Some systems do not expose an inherited regular file via /dev/fd/0. In that
+ * case copy the retained ISO descriptor to the private workspace once. */
+static int stage_iso_path(const char *work, char out[MAX_PATH_LEN]) {
+    int fd = open("/dev/fd/0", O_RDONLY | O_CLOEXEC);
+    struct stat input_stat, fd_stat;
+    if (fd >= 0) {
+        int same = fstat(STDIN_FILENO, &input_stat) == 0 && fstat(fd, &fd_stat) == 0 &&
+                   S_ISREG(fd_stat.st_mode) && input_stat.st_ino == fd_stat.st_ino &&
+                   input_stat.st_dev == fd_stat.st_dev;
+        close(fd);
+        if (same) { snprintf(out, MAX_PATH_LEN, "/dev/fd/0"); return 0; }
+    }
+    if (path_join(out, work, "source.iso")) return -1;
+    fd = open(out, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    unsigned char *buffer = malloc(DEFAULT_BLOCK_SIZE);
+    uint64_t offset = 0;
+    int result = buffer ? 0 : -1;
+    while (!result) {
+        ssize_t n = pread(STDIN_FILENO, buffer, DEFAULT_BLOCK_SIZE, (off_t)offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { result = -1; break; }
+        if (!n) break;
+        size_t written = 0;
+        while (written < (size_t)n) {
+            ssize_t count = write(fd, buffer + written, (size_t)n - written);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) { result = -1; break; }
+            written += (size_t)count;
+        }
+        offset += (uint64_t)n;
+    }
+    free(buffer);
+    if (close(fd) != 0) result = -1;
+    return result;
+}
+
+static int split_windows_image(const char *work, const char *sources, const char *install,
+                               int kind, unsigned part_mib) {
+    char tool[PATH_MAX], wim[MAX_PATH_LEN], swm[MAX_PATH_LEN], part[16];
+    if (user_tool("wimlib-imagex", tool) || path_join(swm, sources, "install.swm")) return -1;
+    const char *source = install;
+    if (kind == 1) {
+        stage_message("Converting oversized install.esd to WIM…");
+        if (path_join(wim, work, "install.wim")) return -1;
+        const char *export_args[] = {"wimlib-imagex", "export", install, "all", wim, "--compress=LZX", NULL};
+        if (stage_command(export_args, -1, 1)) return -1;
+        source = wim;
+    }
+    snprintf(part, sizeof(part), "%u", part_mib);
+    stage_message("Splitting the installation image for FAT32…");
+    const char *split_args[] = {"wimlib-imagex", "split", source, swm, part, "--check", NULL};
+    if (stage_command(split_args, -1, 1)) return -1;
+    struct stat st;
+    if (lstat(swm, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > FAT32_MAX_FILE) return -1;
+    if (unlink(install) != 0) return -1;
+    if (kind == 1 && unlink(wim) != 0) return -1;
+    return 0;
+}
+
+static int copy_windows_to_fat(const char *tree, const char *volume) {
+    DIR *dir = opendir(tree);
+    if (!dir) return -1;
+    size_t used = 7, capacity = 32;
+    const char **args = calloc(capacity, sizeof(*args));
+    if (!args) { closedir(dir); return -1; }
+    args[0] = "mcopy"; args[1] = "-i"; args[2] = volume; args[3] = "-s";
+    args[4] = "-Q"; args[5] = "-b"; args[6] = "-m";
+    struct dirent *entry;
+    int rc = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        if (used + 2 >= capacity) {
+            if (capacity > 65536) { rc = -1; break; }
+            capacity *= 2;
+            const char **grown = realloc(args, capacity * sizeof(*args));
+            if (!grown) { rc = -1; break; }
+            args = grown;
+        }
+        char path[MAX_PATH_LEN];
+        if (path_join(path, tree, entry->d_name)) { rc = -1; break; }
+        args[used] = strdup(path);
+        if (!args[used]) { rc = -1; break; }
+        ++used;
+    }
+    closedir(dir);
+    args[used] = "::/"; args[used + 1] = NULL;
+    if (!rc) rc = stage_command(args, -1, 1);
+    for (size_t i = 7; i < used; ++i) free((void *)args[i]);
+    free(args);
+    return rc;
+}
+
+static void put_le32(unsigned char *p, uint32_t n) {
+    for (int i = 0; i < 4; ++i) p[i] = (unsigned char)(n >> (8 * i));
+}
+static void put_le64(unsigned char *p, uint64_t n) {
+    for (int i = 0; i < 8; ++i) p[i] = (unsigned char)(n >> (8 * i));
+}
+
+static int valid_windows_volume(int fd, uint64_t size, uint32_t sector) {
+    unsigned char bpb[512];
+    if (!size || size % sector || size / sector > UINT32_MAX ||
+        pread(fd, bpb, sizeof(bpb), 0) != sizeof(bpb)) return 0;
+    uint32_t reserved = read_le16(bpb + 14), fats = bpb[16], fat_sectors = read_le32(bpb + 36);
+    uint64_t metadata = (uint64_t)reserved + (uint64_t)fats * fat_sectors;
+    uint64_t sectors = size / sector;
+    return read_le16(bpb + 11) == sector && bpb[13] && !(bpb[13] & (bpb[13] - 1)) &&
+           sector * bpb[13] <= 32768 && reserved && fats && fat_sectors && metadata < sectors &&
+           (sectors - metadata) / bpb[13] >= 65525 && read_le16(bpb + 17) == 0 &&
+           read_le16(bpb + 22) == 0 && read_le32(bpb + 28) == WINDOWS_ALIGNMENT / sector &&
+           read_le32(bpb + 32) == sectors && bpb[510] == 0x55 && bpb[511] == 0xaa;
+}
+
+static int parse_unsigned(const char *value, uint64_t *number) {
+    char *end;
+    if (!value || !isdigit((unsigned char)value[0])) return -1;
+    errno = 0;
+    unsigned long long parsed = strtoull(value, &end, 10);
+    if (errno || *end) return -1;
+    *number = (uint64_t)parsed;
+    return 0;
+}
+
+/* The parent owns the output inode. This mode never accepts a device and
+ * refuses to run with root privileges, even when called directly. */
+static int prepare_windows_volume_main(int argc, char **argv) {
+    uint64_t max_size, sector_arg;
+    if (geteuid() == 0 || argc != 6 || parse_unsigned(argv[4], &max_size) ||
+        parse_unsigned(argv[5], &sector_arg) || (sector_arg != 512 && sector_arg != 1024 &&
+        sector_arg != 2048 && sector_arg != 4096)) return 2;
+    uint32_t sector = (uint32_t)sector_arg;
+    const char *work = argv[2], *volume = argv[3];
+    char tree[MAX_PATH_LEN], iso[MAX_PATH_LEN], sources[MAX_PATH_LEN], install[MAX_PATH_LEN], loader[32];
+    char executable[PATH_MAX];
+    const char *archive = user_tool("7zz", executable) == 0 ? "7zz" : "7z";
+    if (user_tool(archive, executable) || user_tool("mformat", executable) ||
+        user_tool("mcopy", executable) || user_tool("mdir", executable))
+        return stage_error("Windows mode requires 7-Zip and mtools; install the Windows media dependencies.");
+    struct stat input;
+    if (fstat(STDIN_FILENO, &input) || !S_ISREG(input.st_mode) || input.st_size <= 0 ||
+        path_join(tree, work, "files") || mkdir(tree, 0700)) return stage_error("Cannot create the ISO workspace.");
+    if (!has_workspace_space(work, (uint64_t)input.st_size))
+        return stage_error("Not enough temporary space to extract the ISO.");
+    /* The archive and mtools never run as administrator. Keep their configuration
+     * and temporary output in the private staging directory. */
+    setenv("HOME", work, 1);
+    setenv("TMPDIR", work, 1);
+    setenv("MTOOLSRC", "/dev/null", 1);
+    stage_message("Reading Windows ISO…");
+    if (stage_iso_path(work, iso)) return stage_error("Cannot read the retained ISO file.");
+    if (!has_workspace_space(work, (uint64_t)input.st_size))
+        return stage_error("Not enough temporary space to extract the retained ISO.");
+    char output_arg[MAX_PATH_LEN + 4];
+    snprintf(output_arg, sizeof(output_arg), "-o%s", tree);
+    const char *extract[] = {archive, "x", source_uses_udf(STDIN_FILENO) ? "-tUdf" : "-tIso",
+                             "-y", "-bso0", "-bsp0", output_arg, iso, NULL};
+    if (lseek(STDIN_FILENO, 0, SEEK_SET) < 0 || stage_command(extract, STDIN_FILENO, 1))
+        return stage_error("7-Zip could not extract the Windows ISO.");
+    if (strcmp(iso, "/dev/fd/0")) unlink(iso);
+    int kind = 0;
+    if (windows_boot_files(tree, sources, install, &kind, loader))
+        return stage_error("ISO is missing Windows setup, installation image, or a removable-media UEFI bootloader.");
+    windows_tree_size_t tree_size = {0};
+    if (windows_tree_size(tree, kind < 2 ? install : NULL, &tree_size, 0) || tree_size.oversized)
+        return stage_error("ISO contains unsupported file names, links, or non-install files larger than FAT32 allows.");
+    struct stat installation;
+    if (lstat(install, &installation) || installation.st_size <= 0) return stage_error("Cannot read Windows installation image.");
+    if ((uint64_t)installation.st_size > FAT32_MAX_FILE) {
+        if (kind == 2 || user_tool("wimlib-imagex", executable))
+            return stage_error("Oversized Windows installation image; install wimlib to split WIM/ESD media.");
+        if (!has_workspace_space(work, (uint64_t)installation.st_size))
+            return stage_error("Not enough temporary space to split the Windows installation image.");
+        if (split_windows_image(work, sources, install, kind, 3800))
+            return stage_error("Could not split the Windows installation image into FAT32-compatible parts.");
+        if (windows_boot_files(tree, sources, install, &kind, loader) || kind != 2)
+            return stage_error("Windows split image is missing or invalid.");
+    }
+    tree_size = (windows_tree_size_t){0};
+    if (windows_tree_size(tree, NULL, &tree_size, 0) || tree_size.oversized)
+        return stage_error("Windows media still contains a file larger than FAT32 allows.");
+    if (tree_size.bytes > max_size || tree_size.entries > UINT64_MAX / 32768)
+        return stage_error("Target is too small for the Windows installation files.");
+    uint64_t overhead = tree_size.bytes / 25 + tree_size.entries * 32768 + 64 * WINDOWS_ALIGNMENT;
+    if (overhead > max_size - tree_size.bytes || tree_size.bytes + overhead > UINT64_MAX - WINDOWS_ALIGNMENT)
+        return stage_error("Target is too small for a FAT32 Windows installer.");
+    uint64_t volume_size = (tree_size.bytes + overhead + WINDOWS_ALIGNMENT - 1) / WINDOWS_ALIGNMENT * WINDOWS_ALIGNMENT;
+    uint64_t minimum = ((uint64_t)sector * 70000 + WINDOWS_ALIGNMENT - 1) / WINDOWS_ALIGNMENT * WINDOWS_ALIGNMENT;
+    if (volume_size < minimum) volume_size = minimum;
+    if (volume_size > max_size || volume_size / sector > UINT32_MAX)
+        return stage_error("Target cannot fit the required FAT32 partition.");
+    if (!has_workspace_space(work, volume_size))
+        return stage_error("Not enough temporary space for the FAT32 installer.");
+    int fd = open(volume, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        st.st_uid != geteuid() || ftruncate(fd, (off_t)volume_size)) {
+        if (fd >= 0) close(fd);
+        return stage_error("Cannot allocate the FAT32 staging image.");
+    }
+    close(fd);
+    char sectors[32], sector_size[16], size_code[16], hidden[16], cluster[16];
+    unsigned code = 0;
+    for (uint32_t n = sector; n > 128; n >>= 1) ++code;
+    unsigned cluster_sectors = volume_size >= 70000ULL * 4096 ? 4096 / sector : 1;
+    snprintf(sectors, sizeof(sectors), "%" PRIu64, volume_size / sector);
+    snprintf(sector_size, sizeof(sector_size), "%u", sector);
+    snprintf(size_code, sizeof(size_code), "%u", code);
+    snprintf(hidden, sizeof(hidden), "%" PRIu64, WINDOWS_ALIGNMENT / sector);
+    snprintf(cluster, sizeof(cluster), "%u", cluster_sectors);
+    stage_message("Creating FAT32 Windows installer…");
+    const char *format[] = {"mformat", "-i", volume, "-F", "-S", size_code, "-M", sector_size,
+                            "-T", sectors, "-H", hidden, "-c", cluster, "-v", "WINUSB", "::", NULL};
+    if (stage_command(format, -1, 1) || copy_windows_to_fat(tree, volume))
+        return stage_error("Cannot format or populate the FAT32 staging image.");
+    stage_message("Checking Windows installer files…");
+    char boot_path[128], install_path[128];
+    snprintf(boot_path, sizeof(boot_path), "::/efi/boot/%s", loader);
+    snprintf(install_path, sizeof(install_path), "::/sources/%s", kind == 0 ? "install.wim" : kind == 1 ? "install.esd" : "install.swm");
+    const char *check[] = {"mdir", "-i", volume, "::/sources/boot.wim", boot_path, install_path, NULL};
+    fd = open(volume, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int valid = fd >= 0 && valid_windows_volume(fd, volume_size, sector) && stage_command(check, -1, 1) == 0;
+    if (fd >= 0) close(fd);
+    if (!valid) return stage_error("FAT32 structure or Windows boot files failed validation.");
+    stage_message("Windows installer is ready to write.");
+    return 0;
+}
+
+/* Preparation subprocesses have a separate process group so cancellation also
+ * interrupts archive extraction and WIM splitting. Only async-signal-safe
+ * descriptor and credential operations occur between fork and exec. */
+static int staging_account(uid_t *uid, gid_t *gid, char home[MAX_PATH_LEN]) {
+    *uid = geteuid(); *gid = getegid();
+    home[0] = '\0';
+    const char *value = getenv("SUDO_UID");
+    if (!value) value = getenv("PKEXEC_UID");
+    struct passwd record, *account = NULL;
+    char buffer[16384];
+    uint64_t id;
+    if (*uid != 0) {
+        if (getpwuid_r(*uid, &record, buffer, sizeof(buffer), &account) == 0 && account && account->pw_dir)
+            snprintf(home, MAX_PATH_LEN, "%s", account->pw_dir);
+        return 0;
+    }
+    if (value && parse_unsigned(value, &id) == 0 && id && id <= UINT32_MAX)
+        (void)getpwuid_r((uid_t)id, &record, buffer, sizeof(buffer), &account);
+    if (!account && getenv("DOAS_USER"))
+        (void)getpwnam_r(getenv("DOAS_USER"), &record, buffer, sizeof(buffer), &account);
+    if (!account || account->pw_uid == 0)
+        (void)getpwnam_r("nobody", &record, buffer, sizeof(buffer), &account);
+    if (!account || account->pw_uid == 0) { errno = EACCES; return -1; }
+    *uid = account->pw_uid; *gid = account->pw_gid;
+    if (account->pw_dir) snprintf(home, MAX_PATH_LEN, "%s", account->pw_dir);
+    return 0;
+}
+
+static pid_t spawn_stage_process(const char *path, char *const argv[], char *const env[],
+                                 uid_t uid, gid_t gid, int input, int output) {
+    int drop = geteuid() == 0;
+    pid_t pid = fork();
+    if (pid != 0) {
+        if (pid > 0) (void)setpgid(pid, pid);
+        return pid;
+    }
+    if (setpgid(0, 0) || (input >= 0 && dup2(input, STDIN_FILENO) < 0) ||
+        (output >= 0 && (dup2(output, STDOUT_FILENO) < 0 || dup2(output, STDERR_FILENO) < 0))) _exit(126);
+    if (drop && (setgroups(1, &gid) || setgid(gid) || setuid(uid) || geteuid() == 0)) _exit(126);
+    execve(path, argv, env);
+    _exit(127);
+}
+
+static int wait_stage_process(pid_t pid, int fd, write_context_t *ctx) {
+    char line[512] = "", last[512] = "";
+    size_t used = 0;
+    int status = 0, ended = 0, cancelled = 0, polls = 0;
+    if (fd >= 0) {
+        int flags = fcntl(fd, F_GETFL);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+            kill(-pid, SIGKILL); close(fd);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            return -1;
+        }
+    }
+    while (!ended) {
+        if (ctx && write_cancelled(ctx)) {
+            if (!cancelled) { kill(-pid, SIGTERM); cancelled = 1; }
+            if (++polls >= 10) kill(-pid, SIGKILL);
+        }
+        if (fd >= 0) {
+            char chunk[512];
+            ssize_t n;
+            while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
+                for (ssize_t i = 0; i < n; ++i) {
+                    if (chunk[i] == '\n' || chunk[i] == '\r') {
+                        line[used] = '\0';
+                        const char *prefix = "UnixImage stage: ";
+                        if (!strncmp(line, prefix, strlen(prefix))) {
+                            snprintf(last, sizeof(last), "%s", line + strlen(prefix));
+                            if (ctx && !cancelled) set_write_status(ctx, STATE_PREPARING, 0, "%s", last);
+                        } else if (used) log_message("INFO", "%s", line);
+                        used = 0;
+                    } else if (used + 1 < sizeof(line)) line[used++] = chunk[i];
+                }
+                if (ctx && write_cancelled(ctx)) break;
+            }
+        }
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) ended = 1;
+        else if (done < 0 && errno != EINTR) { status = -1; ended = 1; }
+        else { struct timespec pause = {0, 100000000L}; nanosleep(&pause, NULL); }
+    }
+    if (fd >= 0) close(fd);
+    /* A failed or cancelled child must not leave descendant tools running. */
+    if (cancelled || status == -1 || !WIFEXITED(status) || WEXITSTATUS(status)) {
+        (void)kill(-pid, SIGKILL);
+        if (ctx && !cancelled) set_write_status(ctx, STATE_ERROR, -1, "%s",
+            last[0] ? last : "Windows media preparation failed. Check 7-Zip, mtools and wimlib.");
+        return -1;
+    }
+    return 0;
+}
+
+static void cleanup_windows_work(const char *work, uid_t uid, gid_t gid) {
+    char *const args[] = {"rm", "-rf", (char *)work, NULL};
+    int nullfd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    pid_t pid = spawn_stage_process("/bin/rm", args, trusted_env, uid, gid, -1, nullfd);
+    if (nullfd >= 0) close(nullfd);
+    if (pid > 0) (void)wait_stage_process(pid, -1, NULL);
+    if (rmdir(work) != 0 && errno != ENOENT)
+        log_message("ERROR", "Cannot remove temporary workspace %s: %s", work, strerror(errno));
+}
+
+static int prepare_windows_volume(int image_fd, const device_t *target, write_context_t *ctx,
+                                  windows_volume_t *volume) {
+    volume->fd = -1;
+    uint32_t sector = target->sector_size;
+    if ((sector != 512 && sector != 1024 && sector != 2048 && sector != 4096) ||
+        target->size % sector || target->size <= 2 * WINDOWS_ALIGNMENT || target->size > INT64_MAX) {
+        set_write_error(ctx, EINVAL, "Unsupported Windows installer target geometry");
+        return -1;
+    }
+    if (!app_exe_path[0]) { set_write_error(ctx, ENOENT, "Cannot resolve the preparation executable"); return -1; }
+    uid_t uid; gid_t gid;
+    char home[MAX_PATH_LEN];
+    if (staging_account(&uid, &gid, home)) { set_write_error(ctx, errno, "Cannot select an unprivileged preparation account"); return -1; }
+    char parent[MAX_PATH_LEN] = "/var/tmp/uniximage-windows-XXXXXX", work[MAX_PATH_LEN], image[MAX_PATH_LEN];
+    if (!mkdtemp(parent)) {
+        snprintf(parent, sizeof(parent), "/tmp/uniximage-windows-XXXXXX");
+        if (!mkdtemp(parent)) { set_write_error(ctx, errno, "Cannot create Windows workspace"); return -1; }
+    }
+    int result = -1, owns_work = 0;
+    if (path_join(work, parent, "work") || path_join(image, parent, "volume.img") ||
+        chmod(parent, 0711) || mkdir(work, 0700)) goto cleanup;
+    owns_work = 1;
+    if (geteuid() == 0 && chown(work, uid, gid)) goto cleanup;
+    volume->fd = open(image, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (volume->fd < 0 || (geteuid() == 0 && fchown(volume->fd, uid, gid))) goto cleanup;
+    char max_size[32], sector_text[16];
+    snprintf(max_size, sizeof(max_size), "%" PRIu64, target->size - 2 * WINDOWS_ALIGNMENT);
+    snprintf(sector_text, sizeof(sector_text), "%u", sector);
+    char *const args[] = {app_exe_path, WINDOWS_WORKER_ARG, work, image, max_size, sector_text, NULL};
+    /* The PATH can include a user package environment because the child drops
+     * all root credentials before executing any of its programs. */
+    char path_env[16384];
+    const char *path = cli_windows_tool_path ? cli_windows_tool_path : getenv("PATH");
+    snprintf(path_env, sizeof(path_env), "PATH=%.8192s:/opt/homebrew/bin:/opt/local/bin:/usr/pkg/bin:/usr/local/bin:/usr/local/lib/uniximage-gtk/bin:/usr/bin:/bin:%s/.local/bin", path ? path : "", home[0] ? home : "/nonexistent");
+    char *const environment[] = {path_env, "LANG=en_US.UTF-8", "LC_NUMERIC=C", NULL};
+    int pipefd[2];
+    if (make_pipe(pipefd)) goto cleanup;
+    pid_t pid = spawn_stage_process(app_exe_path, args, environment, uid, gid, image_fd, pipefd[1]);
+    close(pipefd[1]);
+    if (pid < 0) { close(pipefd[0]); goto cleanup; }
+    if (wait_stage_process(pid, pipefd[0], ctx)) goto cleanup;
+    if (geteuid() == 0 && fchown(volume->fd, 0, 0)) goto cleanup;
+    struct stat st;
+    if (fstat(volume->fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_nlink != 1 ||
+        (uint64_t)st.st_size > target->size - 2 * WINDOWS_ALIGNMENT ||
+        !valid_windows_volume(volume->fd, (uint64_t)st.st_size, sector)) goto cleanup;
+    volume->size = (uint64_t)st.st_size;
+    result = 0;
+cleanup:
+    if (owns_work) cleanup_windows_work(work, uid, gid);
+    if (volume->fd >= 0) (void)unlink(image);
+    (void)rmdir(parent);
+    if (!result && fstat(volume->fd, &volume->identity) != 0) result = -1;
+    if (result) {
+        if (volume->fd >= 0) close(volume->fd);
+        volume->fd = -1;
+        if (!write_cancelled(ctx) && ctx->state != STATE_ERROR)
+            set_write_error(ctx, errno ? errno : EIO, "Cannot prepare Windows installer workspace");
+    }
+    return result;
+}
+
+static uint32_t gpt_crc32(const unsigned char *data, size_t length) {
+    uint32_t crc = UINT32_MAX;
+    for (size_t i = 0; i < length; ++i) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1)));
+    }
+    return ~crc;
+}
+
+static int random_guid(unsigned char guid[16]) {
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t used = 0;
+    while (used < 16) {
+        ssize_t n = read(fd, guid + used, 16 - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { close(fd); return -1; }
+        used += (size_t)n;
+    }
+    close(fd);
+    guid[7] = (guid[7] & 0x0f) | 0x40; /* GPT GUID fields are little endian. */
+    guid[8] = (guid[8] & 0x3f) | 0x80;
+    return 0;
+}
+
+static void gpt_header(unsigned char *header, uint64_t current, uint64_t backup,
+                       uint64_t first, uint64_t last, uint64_t entries_lba,
+                       const unsigned char disk_guid[16], uint32_t entries_crc) {
+    memcpy(header, "EFI PART", 8);
+    put_le32(header + 8, 0x00010000); put_le32(header + 12, 92);
+    put_le64(header + 24, current); put_le64(header + 32, backup);
+    put_le64(header + 40, first); put_le64(header + 48, last);
+    memcpy(header + 56, disk_guid, 16);
+    put_le64(header + 72, entries_lba);
+    put_le32(header + 80, 128); put_le32(header + 84, 128); put_le32(header + 88, entries_crc);
+    put_le32(header + 16, gpt_crc32(header, 92));
+}
+
+/* Partition metadata is written last, after the FAT volume, to avoid exposing a
+ * partially populated installer to automounters. GPT's backup metadata belongs
+ * at the actual end of the selected disk, not at the end of the staged volume. */
+static void mbr_chs(unsigned char chs[3], uint64_t lba) {
+    uint64_t cylinder = lba / (255 * 63);
+    if (cylinder > 1023) { memset(chs, 0xff, 3); return; }
+    chs[0] = (unsigned char)(lba / 63 % 255);
+    chs[1] = (unsigned char)((lba % 63 + 1) | ((cylinder >> 2) & 0xc0));
+    chs[2] = (unsigned char)cylinder;
+}
+
+static int windows_partition_layout(unsigned char *head, unsigned char *tail,
+                                    uint64_t capacity, uint64_t volume_size, uint32_t sector,
+                                    partition_scheme_t requested) {
+    if ((sector != 512 && sector != 1024 && sector != 2048 && sector != 4096) ||
+        capacity % sector || volume_size % sector || !volume_size || capacity < 2 * WINDOWS_ALIGNMENT ||
+        volume_size > capacity - 2 * WINDOWS_ALIGNMENT) return -1;
+    memset(head, 0, WINDOWS_ALIGNMENT); memset(tail, 0, WINDOWS_ALIGNMENT);
+    uint64_t blocks = capacity / sector, start = WINDOWS_ALIGNMENT / sector, length = volume_size / sector;
+    int gpt = requested != PARTscheme_MBR;
+    unsigned char *mbr = head + 446;
+    head[510] = 0x55; head[511] = 0xaa;
+    if (!gpt) {
+        if (start + length - 1 > UINT32_MAX) return -1;
+        mbr[4] = 0xef; /* UEFI system partition on MBR, per UEFI 5.2.2. */
+        mbr_chs(mbr + 1, start); mbr_chs(mbr + 5, start + length - 1);
+        put_le32(mbr + 8, (uint32_t)start); put_le32(mbr + 12, (uint32_t)length);
+        return 0;
+    }
+    mbr[1] = 0; mbr[2] = 2; mbr[3] = 0; mbr[4] = 0xee;
+    mbr_chs(mbr + 5, blocks - 1);
+    put_le32(mbr + 8, 1); put_le32(mbr + 12, blocks - 1 > UINT32_MAX ? UINT32_MAX : (uint32_t)(blocks - 1));
+    size_t entries_bytes = 128 * 128;
+    uint64_t entries_blocks = entries_bytes / sector;
+    uint64_t first = 2 + entries_blocks, last = blocks - entries_blocks - 2;
+    if (start < first || start + length - 1 > last) return -1;
+    unsigned char *entries = head + 2 * sector;
+    const unsigned char esp_guid[16] = {0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b};
+    unsigned char disk_guid[16];
+    memcpy(entries, esp_guid, sizeof(esp_guid));
+    if (random_guid(disk_guid) || random_guid(entries + 16)) return -1;
+    put_le64(entries + 32, start); put_le64(entries + 40, start + length - 1);
+    const char *name = "Windows installer";
+    for (size_t i = 0; name[i]; ++i) entries[56 + i * 2] = (unsigned char)name[i];
+    uint32_t crc = gpt_crc32(entries, entries_bytes);
+    memcpy(tail + WINDOWS_ALIGNMENT - sector - entries_bytes, entries, entries_bytes);
+    gpt_header(head + sector, 1, blocks - 1, first, last, 2, disk_guid, crc);
+    gpt_header(tail + WINDOWS_ALIGNMENT - sector, blocks - 1, 1, first, last,
+               blocks - entries_blocks - 1, disk_guid, crc);
+    return 0;
+}
+
+static int write_windows_region(int fd, uint64_t offset, const unsigned char *data,
+                                 size_t size, size_t io_limit, write_context_t *ctx) {
+    return lseek(fd, (off_t)offset, SEEK_SET) < 0 ? -1 : write_chunk_full(fd, data, size, io_limit, ctx);
+}
+
+static int verify_windows_region(int fd, uint64_t offset, const unsigned char *data,
+                                  unsigned char *compare, size_t size, size_t io_limit, write_context_t *ctx) {
+    if (!compare || lseek(fd, (off_t)offset, SEEK_SET) < 0 || read_chunk_full(fd, compare, size, io_limit, ctx, NULL) != (ssize_t)size ||
+        memcmp(data, compare, size)) { errno = EIO; return -1; }
+    return 0;
+}
+
+static int write_windows_media_fd(int dst, windows_volume_t *volume, uint64_t capacity,
+                                  uint32_t sector, write_context_t *ctx) {
+    size_t block = ctx->block_size / sector * sector;
+    if (block < WINDOWS_ALIGNMENT) block = WINDOWS_ALIGNMENT;
+    size_t alignment = sector > 4096 ? sector : 4096;
+    unsigned char *buffer = NULL, *compare = NULL, *head = NULL, *tail = NULL;
+    int changed = 0, result = -1;
+    if (posix_memalign((void **)&buffer, alignment, block) ||
+        posix_memalign((void **)&head, alignment, WINDOWS_ALIGNMENT) ||
+        posix_memalign((void **)&tail, alignment, WINDOWS_ALIGNMENT) ||
+        (ctx->verify && posix_memalign((void **)&compare, alignment, block))) {
+        set_write_error(ctx, ENOMEM, "Cannot allocate Windows writer buffers"); goto done;
+    }
+    if (windows_partition_layout(head, tail, capacity, volume->size, sector, ctx->partition_scheme)) {
+        set_write_error(ctx, EINVAL, "Cannot create a valid Windows partition table"); goto done;
+    }
+    struct stat source_stat;
+    if (fstat(volume->fd, &source_stat) || !same_source(&volume->identity, &source_stat) ||
+        !valid_windows_volume(volume->fd, volume->size, sector)) {
+        set_write_error(ctx, EIO, "Windows staging data changed before writing"); goto done;
+    }
+    if (write_cancelled(ctx)) goto done;
+    size_t write_limit = device_io_limit(dst, block, sector, 0);
+    memset(buffer, 0, WINDOWS_ALIGNMENT);
+    changed = 1;
+    if (write_windows_region(dst, 0, buffer, WINDOWS_ALIGNMENT, write_limit, ctx) ||
+        write_windows_region(dst, capacity - WINDOWS_ALIGNMENT, buffer, WINDOWS_ALIGNMENT, write_limit, ctx) ||
+        lseek(dst, (off_t)WINDOWS_ALIGNMENT, SEEK_SET) < 0 || lseek(volume->fd, 0, SEEK_SET) < 0) {
+        set_write_error(ctx, errno, "Cannot clear previous disk signatures"); goto done;
+    }
+    pthread_mutex_lock(&app.mutex);
+    ctx->bytes_total = volume->size;
+    pthread_mutex_unlock(&app.mutex);
+    start_transfer_progress(ctx, STATE_WRITING);
+    read_ahead_t reader;
+    read_ahead_start(&reader, volume->fd, buffer, block, alignment, ctx);
+    uint64_t written = 0;
+    int transfer = transfer_chunks(&reader, dst, volume->size, sector, write_limit, NULL, volume->size, &written);
+    read_ahead_stop(&reader);
+    if (transfer || fstat(volume->fd, &source_stat) || !same_source(&volume->identity, &source_stat)) {
+        set_write_error(ctx, transfer ? errno : EIO, "Windows installer write failed or staging data changed"); goto done;
+    }
+    if (write_cancelled(ctx)) goto done;
+    set_write_status(ctx, STATE_SYNCING, 100, "Finalizing the Windows partition table…");
+    if (write_windows_region(dst, capacity - WINDOWS_ALIGNMENT, tail, WINDOWS_ALIGNMENT, write_limit, ctx) ||
+        write_windows_region(dst, 0, head, WINDOWS_ALIGNMENT, write_limit, ctx) || flush_disk(dst)) {
+        set_write_error(ctx, errno, "Cannot finalize the Windows installer disk"); goto done;
+    }
+    changed = 0;
+    if (ctx->verify && !write_cancelled(ctx)) {
+#if defined(__linux__) && defined(BLKFLSBUF)
+        (void)ioctl(dst, BLKFLSBUF);
+#endif
+        size_t read_limit = device_io_limit(dst, block, sector, 1);
+        if (verify_windows_region(dst, 0, head, compare, WINDOWS_ALIGNMENT, read_limit, ctx) ||
+            verify_windows_region(dst, capacity - WINDOWS_ALIGNMENT, tail, compare, WINDOWS_ALIGNMENT, read_limit, ctx) ||
+            lseek(dst, (off_t)WINDOWS_ALIGNMENT, SEEK_SET) < 0 || lseek(volume->fd, 0, SEEK_SET) < 0) {
+            set_write_error(ctx, EIO, "Windows partition verification failed"); goto done;
+        }
+        start_transfer_progress(ctx, STATE_VERIFYING);
+        read_ahead_start(&reader, volume->fd, buffer, block, alignment, ctx);
+        uint64_t verified;
+        transfer = transfer_chunks(&reader, dst, volume->size, sector, read_limit, compare, volume->size, &verified);
+        read_ahead_stop(&reader);
+        if (transfer || fstat(volume->fd, &source_stat) || !same_source(&volume->identity, &source_stat)) {
+            set_write_error(ctx, EIO, "Windows installer verification failed"); goto done;
+        }
+    }
+    if (!write_cancelled(ctx)) result = 0;
+done:
+    if (changed) (void)flush_disk(dst);
+    free(buffer); free(compare); free(head); free(tail);
+    return result;
+}
+
+static int stream_windows_volume(int image_fd, windows_volume_t *volume, const device_t *target,
+                                 write_context_t *ctx) {
+    int dst = -1, result = -1;
+    uint32_t sector = target->sector_size;
+    struct stat source_stat;
+    if (fstat(image_fd, &source_stat) || !same_source(&app.image.source_stat, &source_stat) ||
+        source_is_on_target(volume->fd, target->path) || source_is_on_target(image_fd, target->path) ||
+        target_is_unsafe(target->path)) {
+        set_write_error(ctx, EACCES, "Source or target changed during Windows preparation"); goto done;
+    }
+    if (write_cancelled(ctx)) goto done;
+    set_write_status(ctx, STATE_UNMOUNTING, 0, "Unmounting target drive…");
+#if defined(__linux__)
+    int unmounted = unmount_device_linux_deep(target->path);
+#else
+    int unmounted = unmount_device(target->path);
+#endif
+    if (unmounted) { set_write_error(ctx, EBUSY, "Could not safely unmount target"); goto done; }
+    if (write_cancelled(ctx)) goto done;
+    int flags = (ctx->verify ? O_RDWR : O_WRONLY) | O_CLOEXEC | O_NOFOLLOW;
+#if defined(__linux__)
+    flags |= O_EXCL;
+#endif
+    dst = open(target->path, flags);
+    if (dst < 0) { set_write_error(ctx, errno, "Cannot open Windows target disk"); goto done; }
+    if (!target_matches_fd(dst, target, sector) || target_is_unsafe(target->path)) {
+        set_write_error(ctx, EACCES, "Target changed or became active"); goto done;
+    }
+    result = write_windows_media_fd(dst, volume, target->size, sector, ctx);
+done:
+    if (dst >= 0 && close(dst) && result == 0) {
+        set_write_error(ctx, errno, "Cannot close the Windows installer disk");
+        result = -1;
+    }
+    return result;
+}
+
+static int windows_usb_write(int image_fd, const device_t *target, write_context_t *ctx) {
+    windows_volume_t volume;
+    if (prepare_windows_volume(image_fd, target, ctx, &volume)) return -1;
+    int result = stream_windows_volume(image_fd, &volume, target, ctx);
+    close(volume.fd);
+    if (!result) set_write_status(ctx, STATE_COMPLETE, 100, "Complete! Windows UEFI installer is ready.");
+    return result;
+}
+
 void *write_thread(void *arg) {
     (void)arg;
     write_context_t *ctx = &app.ctx;
@@ -3704,19 +3844,10 @@ void *write_thread(void *arg) {
     if (write_cancelled(ctx)) goto cleanup;
 
     if (ctx->mode == WRITE_MODE_WINDOWS) {
-#if defined(__linux__)
         if (geteuid() != 0) set_write_error(ctx, EACCES, "Root privileges required for Windows mode");
-        else {
-            /* losetup opens this retained file, even if the selected path is renamed. */
-            char retained_path[64];
-            snprintf(retained_path, sizeof(retained_path), "/proc/%ld/fd/%d", (long)getpid(), image_fd);
-            if (windows_usb_write(retained_path, device_path, ctx) != 0 &&
-                ctx->state != STATE_ERROR && ctx->state != STATE_CANCELLED)
-                set_write_error(ctx, EIO, "Windows USB creation failed");
-        }
-#else
-        set_write_error(ctx, ENOTSUP, "Windows installer mode requires Linux");
-#endif
+        else if (windows_usb_write(image_fd, target, ctx) != 0 &&
+                 ctx->state != STATE_ERROR && ctx->state != STATE_CANCELLED && !write_cancelled(ctx))
+            set_write_error(ctx, EIO, "Windows installer creation failed");
         goto cleanup;
     }
 
@@ -3959,7 +4090,7 @@ static void update_ready_status(void) {
         char size[32];
         format_size(app.image.size, size, sizeof(size));
         snprintf(ready, sizeof(ready), "%s · %s · Ready to write",
-                 get_image_type_name(app.image.type), size);
+                 gui_windows_mode() ? "Windows UEFI installer" : get_image_type_name(app.image.type), size);
         message = ready;
     }
     gtk_label_set_text(GTK_LABEL(app.status_label), message);
@@ -3980,7 +4111,7 @@ static void device_probe_finished(GObject *source, GAsyncResult *result,
     (void)source; (void)user_data;
     GTask *task = G_TASK(result);
     device_probe_t *probe = g_task_get_task_data(task);
-    if (probe->generation != app.device_probe_generation) return;
+    if (!app.window || probe->generation != app.device_probe_generation) return;
     app.devices_probing = 0;
     if (app.running) { update_write_enabled(); return; }
     device_t previous = {0};
@@ -4042,7 +4173,7 @@ static void image_probe_finished(GObject *source, GAsyncResult *result,
     GTask *task = G_TASK(result);
     image_probe_t *probe = g_task_get_task_data(task);
     gboolean ok = g_task_propagate_boolean(task, NULL);
-    if (probe->generation != app.image_probe_generation) return;
+    if (!app.window || probe->generation != app.image_probe_generation) return;
     g_clear_object(&app.image_cancellable);
     app.image_probing = 0;
     if (ok) {
@@ -4113,6 +4244,18 @@ static void on_image_entry_activate(GtkEntry *entry, gpointer data) {
     g_free(filename);
 }
 
+static void on_image_dropped(GtkWidget *widget, GdkDragContext *context, gint x, gint y,
+                             GtkSelectionData *selection, guint info, guint timestamp, gpointer data) {
+    (void)widget; (void)x; (void)y; (void)info; (void)data;
+    gchar **uris = gtk_selection_data_get_uris(selection);
+    gchar *filename = uris && uris[0] && !uris[1] ? g_filename_from_uri(uris[0], NULL, NULL) : NULL;
+    gboolean accepted = filename && !app.running && !app.timer_id && !app.chooser_open;
+    if (accepted) queue_image_probe(filename);
+    gtk_drag_finish(context, accepted, FALSE, timestamp);
+    g_free(filename);
+    g_strfreev(uris);
+}
+
 static void configure_image_chooser(GtkFileChooser *chooser) {
     gtk_file_chooser_set_local_only(chooser, TRUE);
     GtkFileFilter *filter = gtk_file_filter_new();
@@ -4161,7 +4304,7 @@ void on_browse_clicked(GtkButton *button, gpointer user_data) {
     update_write_enabled();
 #if GTK_CHECK_VERSION(3, 20, 0)
     GtkFileChooserNative *dialog = gtk_file_chooser_native_new(
-        "Select Disk Image", GTK_WINDOW(app.window), GTK_FILE_CHOOSER_ACTION_OPEN, "_Open", "_Cancel");
+        "Select Disk Image", GTK_WINDOW(app.window), GTK_FILE_CHOOSER_ACTION_OPEN, NULL, NULL);
     configure_image_chooser(GTK_FILE_CHOOSER(dialog));
     gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(dialog), TRUE);
     g_signal_connect(dialog, "response", G_CALLBACK(on_native_chooser_response), NULL);
@@ -4200,6 +4343,135 @@ static void on_windows_mode_toggled(GtkToggleButton *button, gpointer user_data)
     update_ready_status();
 }
 
+/* Use the desktop's GTK theme and only bridge its color-scheme preference.
+ * AppKit is already loaded by GDK Quartz; resolving its C runtime keeps the
+ * documented single-file C build working without an Objective-C compiler. */
+static void apply_color_scheme(guint32 scheme) {
+    GtkSettings *settings = gtk_settings_get_default();
+    if (!settings || g_getenv("GTK_THEME")) return;
+    if (scheme == 1 || scheme == 2) {
+        gboolean current = FALSE;
+        g_object_get(settings, "gtk-application-prefer-dark-theme", &current, NULL);
+        if (current != (scheme == 1))
+            g_object_set(settings, "gtk-application-prefer-dark-theme", scheme == 1, NULL);
+    } else {
+#if GTK_CHECK_VERSION(3, 20, 0)
+        gtk_settings_reset_property(settings, "gtk-application-prefer-dark-theme");
+#endif
+    }
+}
+
+#if defined(__APPLE__) && defined(GDK_WINDOWING_QUARTZ)
+static int macos_appearance_is_dark(void) {
+    typedef void *(*lookup_t)(const char *);
+    typedef void *(*send_t)(void *, void *);
+    typedef unsigned char (*responds_t)(void *, void *, void *);
+    lookup_t get_class = (lookup_t)dlsym(RTLD_DEFAULT, "objc_getClass");
+    lookup_t selector = (lookup_t)dlsym(RTLD_DEFAULT, "sel_registerName");
+    send_t send = (send_t)dlsym(RTLD_DEFAULT, "objc_msgSend");
+    responds_t responds = (responds_t)dlsym(RTLD_DEFAULT, "objc_msgSend");
+    if (!get_class || !selector || !send) return -1;
+    void *application_class = get_class("NSApplication");
+    void *application = application_class ? send(application_class, selector("sharedApplication")) : NULL;
+    void *effective = selector("effectiveAppearance");
+    if (!application || !responds(application, selector("respondsToSelector:"), effective)) return -1;
+    void *appearance = send(application, effective);
+    void *name = appearance ? send(appearance, selector("name")) : NULL;
+    const char *utf8 = name ? (const char *)send(name, selector("UTF8String")) : NULL;
+    return utf8 ? strstr(utf8, "Dark") != NULL : -1;
+}
+
+static gboolean refresh_macos_appearance(gpointer unused) {
+    (void)unused;
+    int dark = macos_appearance_is_dark();
+    if (dark >= 0) apply_color_scheme(dark ? 1 : 2);
+    return G_SOURCE_CONTINUE;
+}
+#else
+static void desktop_theme_changed(GSettings *settings, gchar *key, gpointer unused) {
+    (void)key; (void)unused;
+    gchar *scheme = g_settings_get_string(settings, "color-scheme");
+    apply_color_scheme(!strcmp(scheme, "prefer-dark") ? 1 : !strcmp(scheme, "prefer-light") ? 2 : 0);
+    g_free(scheme);
+}
+
+static void configure_gnome_theme_fallback(void) {
+    const char *desktop = g_getenv("XDG_CURRENT_DESKTOP");
+    if (!desktop || !strstr(desktop, "GNOME")) return;
+    GSettingsSchemaSource *source = g_settings_schema_source_get_default();
+    GSettingsSchema *schema = source ? g_settings_schema_source_lookup(source, "org.gnome.desktop.interface", TRUE) : NULL;
+    if (!schema) return;
+    if (g_settings_schema_has_key(schema, "color-scheme")) {
+        GSettings *settings = g_settings_new_full(schema, NULL, NULL);
+        desktop_theme_changed(settings, NULL, NULL);
+        g_signal_connect(settings, "changed::color-scheme", G_CALLBACK(desktop_theme_changed), NULL);
+    }
+    g_settings_schema_unref(schema);
+}
+
+static void apply_portal_value(GVariant *value) {
+    if (!value) return;
+    while (g_variant_is_of_type(value, G_VARIANT_TYPE_VARIANT)) {
+        GVariant *nested = g_variant_get_variant(value);
+        g_variant_unref(value);
+        value = nested;
+    }
+    if (g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32))
+        apply_color_scheme(g_variant_get_uint32(value));
+    g_variant_unref(value);
+}
+
+static void portal_theme_changed(GDBusProxy *proxy, gchar *sender, gchar *signal_name,
+                                 GVariant *parameters, gpointer unused) {
+    (void)proxy; (void)sender; (void)unused;
+    if (strcmp(signal_name, "SettingChanged") ||
+        !g_variant_is_of_type(parameters, G_VARIANT_TYPE("(ssv)"))) return;
+    const gchar *space, *key;
+    GVariant *value;
+    g_variant_get(parameters, "(&s&sv)", &space, &key, &value);
+    if (!strcmp(space, "org.freedesktop.appearance") && !strcmp(key, "color-scheme"))
+        apply_portal_value(value);
+    else g_variant_unref(value);
+}
+
+static void portal_theme_read(GObject *source, GAsyncResult *result, gpointer unused) {
+    (void)unused;
+    GVariant *reply = g_dbus_proxy_call_finish(G_DBUS_PROXY(source), result, NULL);
+    if (!reply) { configure_gnome_theme_fallback(); return; }
+    if (g_variant_is_of_type(reply, G_VARIANT_TYPE("(v)"))) {
+        GVariant *value;
+        g_variant_get(reply, "(v)", &value);
+        apply_portal_value(value);
+    }
+    g_variant_unref(reply);
+}
+
+static void portal_theme_ready(GObject *source, GAsyncResult *result, gpointer unused) {
+    (void)source; (void)unused;
+    GDBusProxy *proxy = g_dbus_proxy_new_for_bus_finish(result, NULL);
+    if (!proxy) { configure_gnome_theme_fallback(); return; }
+    /* The proxy lives for the GUI's process lifetime and delivers live changes. */
+    g_signal_connect(proxy, "g-signal", G_CALLBACK(portal_theme_changed), NULL);
+    g_dbus_proxy_call(proxy, "Read", g_variant_new("(ss)", "org.freedesktop.appearance", "color-scheme"),
+                      G_DBUS_CALL_FLAGS_NONE, 3000, NULL, portal_theme_read, NULL);
+}
+#endif
+
+static void configure_gui_appearance(void) {
+    if (g_getenv("GTK_THEME")) return;
+#if defined(__APPLE__) && defined(GDK_WINDOWING_QUARTZ)
+    g_object_set(gtk_settings_get_default(), "gtk-dialogs-use-header", FALSE, NULL);
+    refresh_macos_appearance(NULL);
+    g_timeout_add_seconds(1, refresh_macos_appearance, NULL);
+#else
+    /* XSettings and GTK configuration remain authoritative on desktops without
+     * the appearance portal. Portal calls never block the UI thread. */
+    g_dbus_proxy_new_for_bus(G_BUS_TYPE_SESSION, G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES,
+                             NULL, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                             "org.freedesktop.portal.Settings", NULL, portal_theme_ready, NULL);
+#endif
+}
+
 gboolean update_progress(gpointer user_data) {
     (void)user_data;
     double progress, speed;
@@ -4220,9 +4492,9 @@ gboolean update_progress(gpointer user_data) {
     if (progress < 0.0) progress = 0.0;
     if (progress > 100.0) progress = 100.0;
     char percent[64];
-    if (state == STATE_WRITING && total == 0) {
+    if ((state == STATE_WRITING && total == 0) || state == STATE_PREPARING || state == STATE_UNMOUNTING) {
         gtk_progress_bar_pulse(GTK_PROGRESS_BAR(app.progress_bar));
-        snprintf(percent, sizeof(percent), "Streaming");
+        snprintf(percent, sizeof(percent), "%s", state == STATE_WRITING ? "Streaming" : "Preparing");
     } else {
         gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.progress_bar), progress / 100.0);
         snprintf(percent, sizeof(percent), "%.1f%%", progress);
@@ -4261,10 +4533,14 @@ static int prompt_password(const char *prompt) {
         "_Cancel", GTK_RESPONSE_CANCEL, "_Authenticate", GTK_RESPONSE_OK, NULL);
     gtk_window_set_position(GTK_WINDOW(dialog), GTK_WIN_POS_CENTER);
     gtk_window_set_keep_above(GTK_WINDOW(dialog), TRUE);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 380, -1);
+    gtk_window_set_resizable(GTK_WINDOW(dialog), FALSE);
     GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     gtk_container_set_border_width(GTK_CONTAINER(content), 12);
     GtkWidget *label = gtk_label_new(prompt);
     gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), 42);
+    gtk_label_set_xalign(GTK_LABEL(label), 0);
     gtk_box_pack_start(GTK_BOX(content), label, FALSE, FALSE, 6);
     GtkWidget *entry = gtk_entry_new();
     gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
@@ -4291,6 +4567,7 @@ static int sudo_askpass(int argc, char **argv) {
         fprintf(stderr, "Cannot open the display for the sudo password prompt.\n");
         return 1;
     }
+    configure_gui_appearance();
     return prompt_password(argc > 2 ? argv[2] : "Administrator password:");
 }
 
@@ -4318,6 +4595,7 @@ static gboolean privileged_status_poll(gpointer user_data) {
                &progress, &bytes_written, &bytes_total, &speed, &eta, &state, &message_start) != 6 ||
         state < STATE_IDLE || state > STATE_CANCELLED) return G_SOURCE_CONTINUE;
     job->status_seen = 1;
+    job->final_state = state;
     char *message = record + message_start;
     message[strcspn(message, "\r\n")] = '\0';
     if (job->cancel_requested && state != STATE_COMPLETE && state != STATE_CANCELLED && state != STATE_ERROR)
@@ -4350,7 +4628,47 @@ static const char *gui_privilege_tool(void) {
 #if defined(__linux__)
     if (trusted_command("pkexec", path, sizeof(path)) == 0) return "pkexec";
 #endif
+    if (trusted_command("doas", path, sizeof(path)) == 0) return "doas";
     return NULL;
+}
+
+/* Prefer the matching standalone writer. This keeps GTK and its user-owned
+ * runtime libraries out of the elevated process when installed together. */
+static const char *privileged_writer_path(char sibling[PATH_MAX]) {
+    const char *slash = strrchr(app_exe_path, '/');
+    if (!slash) return app_exe_path;
+    int len = snprintf(sibling, PATH_MAX, "%.*s/uniximage-cli", (int)(slash - app_exe_path), app_exe_path);
+    if (len <= 0 || len >= PATH_MAX || access(sibling, X_OK) != 0) return app_exe_path;
+    struct stat st;
+    if (stat(sibling, &st) != 0 || !S_ISREG(st.st_mode)) return app_exe_path;
+    int pipefd[2];
+    if (make_pipe(pipefd)) return app_exe_path;
+    const char *args[] = {sibling, "--version", NULL};
+    pid_t pid;
+    if (spawn_redirected(sibling, args, trusted_env, -1, pipefd[1], -1, &pid)) {
+        close(pipefd[0]); close(pipefd[1]); return app_exe_path;
+    }
+    close(pipefd[1]);
+    char version[128] = "";
+    struct pollfd ready = {pipefd[0], POLLIN, 0};
+    int rc = poll(&ready, 1, 1500);
+    ssize_t count = rc > 0 ? read(pipefd[0], version, sizeof(version) - 1) : -1;
+    close(pipefd[0]);
+    if (count < 0) (void)kill(pid, SIGKILL);
+    int status;
+    pid_t waited;
+    do { waited = waitpid(pid, &status, WNOHANG); } while (waited < 0 && errno == EINTR);
+    if (waited == 0) {
+        /* The version command is normally complete when its output arrives. */
+        for (int i = 0; i < 20 && waited == 0; ++i) {
+            struct timespec pause = {0, 10000000L}; nanosleep(&pause, NULL);
+            waited = waitpid(pid, &status, WNOHANG);
+        }
+        if (waited == 0) { (void)kill(pid, SIGKILL); do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR); }
+    }
+    if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) || count <= 0) return app_exe_path;
+    version[strcspn(version, "\r\n")] = '\0';
+    return !strcmp(version, "UnixImage v" VERSION) ? sibling : app_exe_path;
 }
 
 static int launch_privileged_cli_write(privileged_write_job_t *job, const char *tool_path, int use_sudo) {
@@ -4402,14 +4720,27 @@ static int launch_privileged_cli_write(privileged_write_job_t *job, const char *
     snprintf(block_size_arg, sizeof(block_size_arg), "%lu", (unsigned long)job->block_size);
     const char *part = job->partition_scheme == PARTscheme_GPT ? "gpt" :
                        job->partition_scheme == PARTscheme_MBR ? "mbr" : "auto";
-    const char *argv[32];
+    const char *argv[40];
     int n = 0;
-    argv[n++] = tool_path;
+    const char *launch_path = tool_path;
+    char terminal[PATH_MAX], sibling[PATH_MAX];
+    const char *tool_name = strrchr(tool_path, '/');
+    int doas_mode = !use_sudo && tool_name && !strcmp(tool_name + 1, "doas");
+    /* doas reads passwords from a terminal. Xterm is the standard X11
+     * fallback on BSD; a configured nopass rule can also run headlessly. */
+    if (doas_mode && trusted_command("xterm", terminal, sizeof(terminal)) == 0) {
+        launch_path = terminal;
+        argv[n++] = terminal; argv[n++] = "-T"; argv[n++] = "UnixImage authentication";
+        argv[n++] = "-e"; argv[n++] = tool_path;
+    } else {
+        argv[n++] = tool_path;
+        if (doas_mode) argv[n++] = "-n";
+    }
     if (use_sudo) {
         argv[n++] = "-A";
         argv[n++] = "--";
     }
-    argv[n++] = app_exe_path;
+    argv[n++] = privileged_writer_path(sibling);
     argv[n++] = "--sudo-mode";
     argv[n++] = "--cli";
     argv[n++] = "-i"; argv[n++] = job->image_path;
@@ -4419,6 +4750,9 @@ static int launch_privileged_cli_write(privileged_write_job_t *job, const char *
     argv[n++] = "--status-file"; argv[n++] = job->status_file;
     if (job->sync_writes) argv[n++] = "--extra-flush";
     argv[n++] = job->windows ? "--windows" : "--raw";
+    if (job->windows && getenv("PATH") && strlen(getenv("PATH")) <= 8192) {
+        argv[n++] = "--windows-tool-path"; argv[n++] = getenv("PATH");
+    }
     if (job->target_identity[0]) {
         argv[n++] = "--expect-target"; argv[n++] = job->target_identity;
     }
@@ -4435,7 +4769,7 @@ static int launch_privileged_cli_write(privileged_write_job_t *job, const char *
         goto cleanup;
     }
     pid_t pid;
-    if (spawn_redirected(tool_path, argv, env, -1, pipefd[1], pipefd[1], &pid) != 0) {
+    if (spawn_redirected(launch_path, argv, env, -1, pipefd[1], pipefd[1], &pid) != 0) {
         snprintf(job->last_output, sizeof(job->last_output), "Cannot start privileged writer: %s", strerror(errno));
         close(pipefd[0]); close(pipefd[1]); goto cleanup;
     }
@@ -4476,7 +4810,7 @@ static int run_privileged_cli_write(privileged_write_job_t *job) {
     char tool_path[PATH_MAX];
     const char *tool = gui_privilege_tool();
     if (!tool || trusted_command(tool, tool_path, sizeof(tool_path)) != 0) {
-        snprintf(job->last_output, sizeof(job->last_output), "Install sudo to authenticate graphical disk writes");
+        snprintf(job->last_output, sizeof(job->last_output), "Install sudo or doas to authenticate graphical disk writes");
         return 127;
     }
     return launch_privileged_cli_write(job, tool_path, strcmp(tool, "sudo") == 0);
@@ -4485,6 +4819,12 @@ static int run_privileged_cli_write(privileged_write_job_t *job) {
 static gboolean privileged_write_finished(gpointer user_data) {
     privileged_write_job_t *job = user_data;
     if (job->poll_id) g_source_remove(job->poll_id);
+    privileged_status_poll(job);
+    if (job->result == 0 && job->final_state != STATE_COMPLETE) {
+        job->result = -1;
+        if (!job->last_output[0])
+            snprintf(job->last_output, sizeof(job->last_output), "The privileged writer did not report a completed disk write.");
+    }
     close(job->status_descriptor);
     unlink(job->status_file);
     app.privileged_job = NULL;
@@ -4543,22 +4883,34 @@ void on_write_clicked(GtkButton *button, gpointer user_data) {
     }
 
     int windows = gui_windows_mode();
+    if (windows && geteuid() != 0) {
+        char tool[PATH_MAX];
+        if ((user_tool("7zz", tool) && user_tool("7z", tool)) || user_tool("mformat", tool) ||
+            user_tool("mcopy", tool) || user_tool("mdir", tool)) {
+            show_gui_error("Windows installer mode requires 7-Zip and mtools. Run the installer with --windows-tools to install the media utilities.");
+            return;
+        }
+    }
     char size[32];
     format_size(app.selected_device->size, size, sizeof(size));
     gchar *image_name = g_filename_display_basename(app.image.path);
     GtkWidget *dialog = gtk_message_dialog_new(
-        GTK_WINDOW(app.window), GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_YES_NO,
+        GTK_WINDOW(app.window), GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE,
         "Erase %s and write the selected image?", app.selected_device->path);
     gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
         "Device: %s (%s)\nImage: %s\n\nAll existing data on this drive will be lost.%s",
         app.selected_device->model[0] ? app.selected_device->model : app.selected_device->path,
         size, image_name, app.image.is_windows && !windows ?
-        "\nA raw copy of a Windows installer ISO may not be bootable." : "");
+        "\nA raw copy of a Windows installer ISO may not be bootable." : windows ?
+        "\nWindows UEFI media will be prepared and checked before the drive is erased." : "");
     g_free(image_name);
-    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_NO);
+    gtk_dialog_add_button(GTK_DIALOG(dialog), "_Cancel", GTK_RESPONSE_CANCEL);
+    GtkWidget *erase_button = gtk_dialog_add_button(GTK_DIALOG(dialog), "_Erase and Write", GTK_RESPONSE_ACCEPT);
+    gtk_style_context_add_class(gtk_widget_get_style_context(erase_button), GTK_STYLE_CLASS_DESTRUCTIVE_ACTION);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
     int response = gtk_dialog_run(GTK_DIALOG(dialog));
     gtk_widget_destroy(dialog);
-    if (response != GTK_RESPONSE_YES) return;
+    if (response != GTK_RESPONSE_ACCEPT) return;
 
     memset(&app.ctx, 0, sizeof(app.ctx));
     atomic_init(&app.ctx.cancelled, 0);
@@ -4579,7 +4931,7 @@ void on_write_clicked(GtkButton *button, gpointer user_data) {
     gtk_label_set_text(GTK_LABEL(app.eta_label), "—");
     if (geteuid() != 0) {
         if (!gui_privilege_tool()) {
-            show_gui_error("Administrator authentication is unavailable. Install sudo to enable graphical writes.");
+            show_gui_error("Administrator authentication is unavailable. Install sudo or doas to enable graphical writes.");
             return;
         }
         privileged_write_job_t *job = calloc(1, sizeof(*job));
@@ -4687,7 +5039,7 @@ static gboolean on_window_delete(GtkWidget *widget, GdkEvent *event, gpointer da
 
 static void on_exit_clicked(GtkButton *button, gpointer data) {
     (void)button; (void)data;
-    if (!app.running && !app.timer_id && !app.chooser_open) gtk_main_quit();
+    if (!app.running && !app.timer_id && !app.chooser_open) gtk_window_close(GTK_WINDOW(app.window));
     else gtk_label_set_text(GTK_LABEL(app.status_label),
                             "A write is active; please cancel it first");
 }
@@ -4701,195 +5053,231 @@ static gboolean gui_signal_poll(gpointer data) {
         return G_SOURCE_CONTINUE;
     }
     if (app.timer_id || app.chooser_open) return G_SOURCE_CONTINUE;
-    gtk_main_quit();
+    if (app.window) gtk_window_close(GTK_WINDOW(app.window));
     return G_SOURCE_REMOVE;
 }
 
+static GtkWidget *section_label(const char *text) {
+    GtkWidget *label = gtk_label_new(text);
+    PangoAttrList *attributes = pango_attr_list_new();
+    pango_attr_list_insert(attributes, pango_attr_weight_new(PANGO_WEIGHT_SEMIBOLD));
+    gtk_label_set_attributes(GTK_LABEL(label), attributes);
+    pango_attr_list_unref(attributes);
+    gtk_label_set_xalign(GTK_LABEL(label), 0);
+    return label;
+}
+
+static void on_window_destroyed(GtkWidget *window, gpointer unused) {
+    (void)window; (void)unused;
+    app.window = NULL;
+    if (app.image_cancellable) g_cancellable_cancel(app.image_cancellable);
+    if (!gui_application && gtk_main_level() > 0) gtk_main_quit();
+}
+
+static void add_primary_accelerator(GtkWidget *button, GtkAccelGroup *group, const char *key) {
+    guint keyval;
+    GdkModifierType modifiers;
+    gtk_accelerator_parse(key, &keyval, &modifiers);
+    gtk_widget_add_accelerator(button, "clicked", group, keyval, modifiers, GTK_ACCEL_VISIBLE);
+}
+
 void create_gui(void) {
-    app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    configure_gui_appearance();
+    app.window = gui_application ? gtk_application_window_new(gui_application) : gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app.window), "UnixImage");
-    gtk_window_set_default_size(GTK_WINDOW(app.window), 780, 560);
+    gtk_window_set_default_size(GTK_WINDOW(app.window), 690, 510);
     gtk_window_set_position(GTK_WINDOW(app.window), GTK_WIN_POS_CENTER);
+    gtk_window_set_icon_name(GTK_WINDOW(app.window), "drive-removable-media");
     gtk_container_set_border_width(GTK_CONTAINER(app.window), 18);
-    
     g_signal_connect(app.window, "delete-event", G_CALLBACK(on_window_delete), NULL);
-    g_signal_connect(app.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
-    
-    GtkWidget *main_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    g_signal_connect(app.window, "destroy", G_CALLBACK(on_window_destroyed), NULL);
+
+    GtkAccelGroup *shortcuts = gtk_accel_group_new();
+    gtk_window_add_accel_group(GTK_WINDOW(app.window), shortcuts);
+    GtkWidget *main_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_container_add(GTK_CONTAINER(app.window), main_box);
-    
-    GtkWidget *title_label = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title_label), 
-                         "<span size='xx-large' weight='bold'>UnixImage</span>");
-    gtk_widget_set_halign(title_label, GTK_ALIGN_START);
-    gtk_box_pack_start(GTK_BOX(main_box), title_label, FALSE, FALSE, 0);
-    
-    char subtitle[256];
-    snprintf(subtitle, sizeof(subtitle), "%s  ·  v%s", app.os_version, VERSION);
-    GtkWidget *subtitle_label = gtk_label_new(subtitle);
-    gtk_widget_set_halign(subtitle_label, GTK_ALIGN_START);
-    gtk_style_context_add_class(gtk_widget_get_style_context(subtitle_label), "dim-label");
-    gtk_box_pack_start(GTK_BOX(main_box), subtitle_label, FALSE, FALSE, 0);
-    
-    GtkWidget *image_frame = gtk_frame_new("Image File");
-    gtk_box_pack_start(GTK_BOX(main_box), image_frame, FALSE, FALSE, 5);
-    
-    GtkWidget *image_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_container_set_border_width(GTK_CONTAINER(image_box), 10);
-    gtk_container_add(GTK_CONTAINER(image_frame), image_box);
+
+    GtkWidget *image_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 7);
+    gtk_box_pack_start(GTK_BOX(main_box), image_box, FALSE, FALSE, 0);
+    GtkWidget *image_label = section_label("Disk image");
+    gtk_box_pack_start(GTK_BOX(image_box), image_label, FALSE, FALSE, 0);
+    GtkWidget *image_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_pack_start(GTK_BOX(image_box), image_row, FALSE, FALSE, 0);
     app.image_entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(app.image_entry), "Choose an image or enter its path");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app.image_entry), "Choose an ISO or disk image");
+    gtk_entry_set_width_chars(GTK_ENTRY(app.image_entry), 24);
+    gtk_entry_set_max_width_chars(GTK_ENTRY(app.image_entry), 48);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(image_label), app.image_entry);
     gtk_widget_set_tooltip_text(app.image_entry, "Press Enter to inspect a typed or pasted file path.");
     g_signal_connect(app.image_entry, "changed", G_CALLBACK(on_image_entry_changed), NULL);
     g_signal_connect(app.image_entry, "activate", G_CALLBACK(on_image_entry_activate), NULL);
-    gtk_widget_set_hexpand(app.image_entry, TRUE);
-    gtk_box_pack_start(GTK_BOX(image_box), app.image_entry, TRUE, TRUE, 0);
-    
-    GtkWidget *browse_button = gtk_button_new_with_label("Browse...");
-    app.browse_button = browse_button;
-    g_signal_connect(browse_button, "clicked", G_CALLBACK(on_browse_clicked), NULL);
-    gtk_box_pack_start(GTK_BOX(image_box), browse_button, FALSE, FALSE, 0);
-    
-    GtkWidget *device_frame = gtk_frame_new("Target Device");
-    gtk_box_pack_start(GTK_BOX(main_box), device_frame, TRUE, TRUE, 5);
-    
-    GtkWidget *device_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    gtk_container_set_border_width(GTK_CONTAINER(device_box), 10);
-    gtk_container_add(GTK_CONTAINER(device_frame), device_box);
-    
+    gtk_box_pack_start(GTK_BOX(image_row), app.image_entry, TRUE, TRUE, 0);
+    gtk_drag_dest_set(image_row, GTK_DEST_DEFAULT_ALL, NULL, 0, GDK_ACTION_COPY);
+    gtk_drag_dest_add_uri_targets(image_row);
+    g_signal_connect(image_row, "drag-data-received", G_CALLBACK(on_image_dropped), NULL);
+    app.browse_button = gtk_button_new_with_mnemonic("_Browse…");
+    g_signal_connect(app.browse_button, "clicked", G_CALLBACK(on_browse_clicked), NULL);
+    add_primary_accelerator(app.browse_button, shortcuts, "<Primary>o");
+    gtk_box_pack_start(GTK_BOX(image_row), app.browse_button, FALSE, FALSE, 0);
+
+    GtkWidget *device_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 7);
+    gtk_box_pack_start(GTK_BOX(main_box), device_box, TRUE, TRUE, 0);
+    GtkWidget *device_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_pack_start(GTK_BOX(device_box), device_header, FALSE, FALSE, 0);
+    GtkWidget *device_label = section_label("Target drive");
+    gtk_box_pack_start(GTK_BOX(device_header), device_label, TRUE, TRUE, 0);
+    app.refresh_button = gtk_button_new_with_mnemonic("_Refresh");
+    gtk_widget_set_tooltip_text(app.refresh_button, "Scan for connected drives");
+    g_signal_connect(app.refresh_button, "clicked", G_CALLBACK(on_refresh_clicked), NULL);
+    add_primary_accelerator(app.refresh_button, shortcuts, "<Primary>r");
+    gtk_box_pack_end(GTK_BOX(device_header), app.refresh_button, FALSE, FALSE, 0);
+
     GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled),
-                                    GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    gtk_widget_set_size_request(scrolled, -1, 180);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scrolled), GTK_SHADOW_IN);
+    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scrolled), 145);
     gtk_box_pack_start(GTK_BOX(device_box), scrolled, TRUE, TRUE, 0);
-    
     app.device_store = gtk_list_store_new(4, G_TYPE_STRING, G_TYPE_INT, G_TYPE_STRING, G_TYPE_STRING);
     app.device_list = gtk_tree_view_new_with_model(GTK_TREE_MODEL(app.device_store));
+    g_object_unref(app.device_store); /* The view retains the model. */
+    gtk_label_set_mnemonic_widget(GTK_LABEL(device_label), app.device_list);
     gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(app.device_list), TRUE);
-    
+    gtk_tree_view_set_enable_search(GTK_TREE_VIEW(app.device_list), FALSE);
+
     GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
-    GtkTreeViewColumn *column = gtk_tree_view_column_new_with_attributes(
-        "Device", renderer, "text", 0, NULL);
-    gtk_tree_view_append_column(GTK_TREE_VIEW(app.device_list), column);
-    renderer = gtk_cell_renderer_text_new();
-    column = gtk_tree_view_column_new_with_attributes("Capacity", renderer, "text", 2, NULL);
-    gtk_tree_view_append_column(GTK_TREE_VIEW(app.device_list), column);
-    renderer = gtk_cell_renderer_text_new();
-    g_object_set(renderer, "ellipsize", PANGO_ELLIPSIZE_END, NULL);
-    column = gtk_tree_view_column_new_with_attributes("Drive", renderer, "text", 3, NULL);
+    g_object_set(renderer, "ellipsize", PANGO_ELLIPSIZE_END, "ypad", 6, NULL);
+    GtkTreeViewColumn *column = gtk_tree_view_column_new_with_attributes("Drive", renderer, "text", 3, NULL);
     gtk_tree_view_column_set_expand(column, TRUE);
+    gtk_tree_view_column_set_min_width(column, 130);
     gtk_tree_view_append_column(GTK_TREE_VIEW(app.device_list), column);
-    
+    renderer = gtk_cell_renderer_text_new();
+    g_object_set(renderer, "xalign", 1.0f, "ypad", 6, NULL);
+    column = gtk_tree_view_column_new_with_attributes("Capacity", renderer, "text", 2, NULL);
+    gtk_tree_view_column_set_alignment(column, 1.0f);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(app.device_list), column);
+    renderer = gtk_cell_renderer_text_new();
+    g_object_set(renderer, "ellipsize", PANGO_ELLIPSIZE_MIDDLE, "ypad", 6, NULL);
+    column = gtk_tree_view_column_new_with_attributes("Device", renderer, "text", 0, NULL);
+    gtk_tree_view_column_set_min_width(column, 110);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(app.device_list), column);
     GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(app.device_list));
+    gtk_tree_selection_set_mode(selection, GTK_SELECTION_SINGLE);
     g_signal_connect(selection, "changed", G_CALLBACK(on_device_selected), NULL);
-    
     gtk_container_add(GTK_CONTAINER(scrolled), app.device_list);
-    
-    GtkWidget *refresh_button = gtk_button_new_with_label("Refresh Devices");
-    app.refresh_button = refresh_button;
-    g_signal_connect(refresh_button, "clicked", G_CALLBACK(on_refresh_clicked), NULL);
-    gtk_box_pack_start(GTK_BOX(device_box), refresh_button, FALSE, FALSE, 0);
-    
-    GtkWidget *options_frame = gtk_frame_new("Options");
-    gtk_box_pack_start(GTK_BOX(main_box), options_frame, FALSE, FALSE, 5);
-    
-    GtkWidget *options_grid = gtk_grid_new();
-    gtk_grid_set_column_spacing(GTK_GRID(options_grid), 20);
-    gtk_grid_set_row_spacing(GTK_GRID(options_grid), 8);
-    gtk_container_set_border_width(GTK_CONTAINER(options_grid), 10);
-    gtk_container_add(GTK_CONTAINER(options_frame), options_grid);
-    
-    app.verify_check = gtk_check_button_new_with_label("Verify after writing");
-    gtk_grid_attach(GTK_GRID(options_grid), app.verify_check, 0, 0, 1, 1);
-    
-    app.sync_check = gtk_check_button_new_with_label("Extra flushes (safer, slower)");
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app.sync_check), FALSE);
-    gtk_grid_attach(GTK_GRID(options_grid), app.sync_check, 1, 0, 1, 1);
-    
-    GtkWidget *blocksize_label = gtk_label_new("Block Size:");
-    gtk_grid_attach(GTK_GRID(options_grid), blocksize_label, 2, 0, 1, 1);
-    
+
+    GtkWidget *options = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_box_pack_start(GTK_BOX(main_box), options, FALSE, FALSE, 0);
+    GtkWidget *option_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
+    gtk_box_pack_start(GTK_BOX(options), option_row, FALSE, FALSE, 0);
+    app.verify_check = gtk_check_button_new_with_mnemonic("_Verify after writing");
+    gtk_box_pack_start(GTK_BOX(option_row), app.verify_check, FALSE, FALSE, 0);
+    app.bootable_check = gtk_check_button_new_with_label("Windows installer (UEFI)");
+    gtk_widget_set_tooltip_text(app.bootable_check, "Prepare a FAT32 Windows installer with the ISO's UEFI boot files.");
+    g_signal_connect(app.bootable_check, "toggled", G_CALLBACK(on_windows_mode_toggled), NULL);
+    gtk_box_pack_start(GTK_BOX(option_row), app.bootable_check, FALSE, FALSE, 0);
+
+    GtkWidget *advanced = gtk_expander_new("Advanced options");
+    gtk_box_pack_start(GTK_BOX(options), advanced, FALSE, FALSE, 0);
+    GtkWidget *grid = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 7);
+    gtk_widget_set_margin_top(grid, 8);
+    gtk_container_add(GTK_CONTAINER(advanced), grid);
+    GtkWidget *block_label = gtk_label_new("Block size");
+    gtk_label_set_xalign(GTK_LABEL(block_label), 0);
+    gtk_grid_attach(GTK_GRID(grid), block_label, 0, 0, 1, 1);
     app.blocksize_combo = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "512 B");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "4 KiB");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "64 KiB");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "1 MiB");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "4 MiB");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "8 MiB (default)");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "16 MiB");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "32 MiB");
+    const char *blocks[] = {"512 B", "4 KiB", "64 KiB", "1 MiB", "4 MiB", "8 MiB (default)", "16 MiB", "32 MiB", NULL};
+    for (int i = 0; blocks[i]; ++i) gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), blocks[i]);
     gtk_combo_box_set_active(GTK_COMBO_BOX(app.blocksize_combo), 5);
-    gtk_grid_attach(GTK_GRID(options_grid), app.blocksize_combo, 3, 0, 1, 1);
-    
-    GtkWidget *partition_label = gtk_label_new("Windows partition:");
-    gtk_grid_attach(GTK_GRID(options_grid), partition_label, 0, 1, 1, 1);
-    
+    gtk_label_set_mnemonic_widget(GTK_LABEL(block_label), app.blocksize_combo);
+    gtk_grid_attach(GTK_GRID(grid), app.blocksize_combo, 1, 0, 1, 1);
+    GtkWidget *partition_label = gtk_label_new("Windows partition scheme");
+    gtk_label_set_xalign(GTK_LABEL(partition_label), 0);
+    gtk_grid_attach(GTK_GRID(grid), partition_label, 0, 1, 1, 1);
     app.partition_combo = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.partition_combo), "Auto (Recommended)");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.partition_combo), "Automatic");
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.partition_combo), "MBR");
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.partition_combo), "GPT");
     gtk_combo_box_set_active(GTK_COMBO_BOX(app.partition_combo), 0);
-    gtk_grid_attach(GTK_GRID(options_grid), app.partition_combo, 1, 1, 1, 1);
-    
-    app.bootable_check = gtk_check_button_new_with_label("Windows installer mode (Linux)");
-    gtk_widget_set_tooltip_text(app.bootable_check, "Automatically selected for Windows installer ISOs on Linux.");
-    g_signal_connect(app.bootable_check, "toggled", G_CALLBACK(on_windows_mode_toggled), NULL);
-    gtk_grid_attach(GTK_GRID(options_grid), app.bootable_check, 0, 2, 2, 1);
-    
-    GtkWidget *progress_frame = gtk_frame_new("Progress");
-    gtk_box_pack_start(GTK_BOX(main_box), progress_frame, FALSE, FALSE, 5);
-    
-    GtkWidget *progress_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    gtk_container_set_border_width(GTK_CONTAINER(progress_box), 10);
-    gtk_container_add(GTK_CONTAINER(progress_frame), progress_box);
-    
+    gtk_grid_attach(GTK_GRID(grid), app.partition_combo, 1, 1, 1, 1);
+    app.sync_check = gtk_check_button_new_with_label("Extra device flushes");
+    gtk_widget_set_tooltip_text(app.sync_check, "Flush every 256 MiB during a write. A final flush is always performed.");
+    gtk_grid_attach(GTK_GRID(grid), app.sync_check, 0, 2, 2, 1);
+
+    GtkWidget *progress_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 7);
+    gtk_box_pack_start(GTK_BOX(main_box), progress_box, FALSE, FALSE, 0);
     app.progress_bar = gtk_progress_bar_new();
     gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(app.progress_bar), TRUE);
     gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.progress_bar), "Ready");
     gtk_box_pack_start(GTK_BOX(progress_box), app.progress_bar, FALSE, FALSE, 0);
-    
-    GtkWidget *status_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    gtk_box_pack_start(GTK_BOX(progress_box), status_box, FALSE, FALSE, 0);
-    
-    app.status_label = gtk_label_new("Ready");
+    app.status_label = gtk_label_new("Choose a disk image");
+    gtk_label_set_xalign(GTK_LABEL(app.status_label), 0);
     gtk_label_set_line_wrap(GTK_LABEL(app.status_label), TRUE);
-    gtk_label_set_ellipsize(GTK_LABEL(app.status_label), PANGO_ELLIPSIZE_END);
-    gtk_widget_set_halign(app.status_label, GTK_ALIGN_START);
-    gtk_box_pack_start(GTK_BOX(status_box), app.status_label, TRUE, TRUE, 0);
-    
+    gtk_label_set_line_wrap_mode(GTK_LABEL(app.status_label), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_max_width_chars(GTK_LABEL(app.status_label), 72);
+    gtk_box_pack_start(GTK_BOX(progress_box), app.status_label, FALSE, FALSE, 0);
+    GtkWidget *stats = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_box_pack_start(GTK_BOX(progress_box), stats, FALSE, FALSE, 0);
     app.speed_label = gtk_label_new("—");
-    gtk_box_pack_start(GTK_BOX(status_box), app.speed_label, FALSE, FALSE, 0);
-    
+    gtk_style_context_add_class(gtk_widget_get_style_context(app.speed_label), "dim-label");
+    gtk_box_pack_start(GTK_BOX(stats), app.speed_label, FALSE, FALSE, 0);
     GtkWidget *eta_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
-    gtk_box_pack_end(GTK_BOX(status_box), eta_box, FALSE, FALSE, 0);
-    
-    gtk_box_pack_start(GTK_BOX(eta_box), gtk_label_new("ETA:"), FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(stats), eta_box, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(eta_box), gtk_label_new("ETA"), FALSE, FALSE, 0);
     app.eta_label = gtk_label_new("—");
     gtk_box_pack_start(GTK_BOX(eta_box), app.eta_label, FALSE, FALSE, 0);
-    
-    GtkWidget *button_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_box_pack_start(GTK_BOX(main_box), button_box, FALSE, FALSE, 10);
-    
-    app.write_button = gtk_button_new_with_label("Write Image");
-    gtk_style_context_add_class(gtk_widget_get_style_context(app.write_button), GTK_STYLE_CLASS_SUGGESTED_ACTION);
-    gtk_widget_set_size_request(app.write_button, 150, 40);
-    g_signal_connect(app.write_button, "clicked", G_CALLBACK(on_write_clicked), NULL);
-    gtk_box_pack_start(GTK_BOX(button_box), app.write_button, TRUE, TRUE, 0);
-    
-    app.cancel_button = gtk_button_new_with_label("Cancel");
-    gtk_widget_set_size_request(app.cancel_button, 150, 40);
+    gtk_style_context_add_class(gtk_widget_get_style_context(app.eta_label), "dim-label");
+
+    gtk_box_pack_start(GTK_BOX(main_box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 0);
+    GtkWidget *button_box = gtk_button_box_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_button_box_set_layout(GTK_BUTTON_BOX(button_box), GTK_BUTTONBOX_END);
+    gtk_box_set_spacing(GTK_BOX(button_box), 8);
+    gtk_box_pack_end(GTK_BOX(main_box), button_box, FALSE, FALSE, 0);
+    GtkWidget *close_button = gtk_button_new_with_mnemonic("_Close");
+    g_signal_connect(close_button, "clicked", G_CALLBACK(on_exit_clicked), NULL);
+    add_primary_accelerator(close_button, shortcuts, "<Primary>w");
+    add_primary_accelerator(close_button, shortcuts, "<Primary>q");
+    gtk_container_add(GTK_CONTAINER(button_box), close_button);
+    gtk_button_box_set_child_secondary(GTK_BUTTON_BOX(button_box), close_button, TRUE);
+    app.cancel_button = gtk_button_new_with_label("Cancel write");
     gtk_widget_set_sensitive(app.cancel_button, FALSE);
     g_signal_connect(app.cancel_button, "clicked", G_CALLBACK(on_cancel_clicked), NULL);
-    gtk_box_pack_start(GTK_BOX(button_box), app.cancel_button, TRUE, TRUE, 0);
-    
-    GtkWidget *exit_button = gtk_button_new_with_label("Exit");
-    gtk_widget_set_size_request(exit_button, 150, 40);
-    g_signal_connect(exit_button, "clicked", G_CALLBACK(on_exit_clicked), NULL);
-    gtk_box_pack_start(GTK_BOX(button_box), exit_button, TRUE, TRUE, 0);
-    
+    gtk_container_add(GTK_CONTAINER(button_box), app.cancel_button);
+    app.write_button = gtk_button_new_with_mnemonic("_Write Image");
+    gtk_style_context_add_class(gtk_widget_get_style_context(app.write_button), GTK_STYLE_CLASS_SUGGESTED_ACTION);
     gtk_widget_set_sensitive(app.write_button, FALSE);
-    update_device_list();
+    g_signal_connect(app.write_button, "clicked", G_CALLBACK(on_write_clicked), NULL);
+    gtk_container_add(GTK_CONTAINER(button_box), app.write_button);
+    g_object_unref(shortcuts);
+
     gtk_widget_show_all(app.window);
+    update_device_list();
+    gtk_widget_grab_focus(app.image_entry);
+}
+
+static void gui_activate(GtkApplication *application, gpointer initial_image) {
+    (void)application;
+    if (!app.window) {
+        create_gui();
+        if (initial_image) queue_image_probe(initial_image);
+    } else gtk_window_present(GTK_WINDOW(app.window));
+}
+
+static void gui_open(GApplication *application, GFile **files, gint count,
+                     const gchar *hint, gpointer unused) {
+    (void)hint; (void)unused;
+    gui_activate(GTK_APPLICATION(application), NULL);
+    if (count > 0 && !app.running && !app.timer_id && !app.chooser_open) {
+        gchar *path = g_file_get_path(files[0]);
+        if (path) queue_image_probe(path);
+        g_free(path);
+    }
+}
+
+static void gui_quit_action(GSimpleAction *action, GVariant *parameter, gpointer unused) {
+    (void)action; (void)parameter; (void)unused;
+    if (app.window) on_exit_clicked(NULL, NULL);
 }
 
 #endif
@@ -4908,7 +5296,7 @@ static int reexec_with_privilege(int argc, char *argv[]) {
     for (int t = 0; tools[t]; t++) {
         char safe_tool[PATH_MAX];
         if (trusted_command(tools[t], safe_tool, sizeof(safe_tool)) != 0) continue;
-        char **new_argv = calloc((size_t)argc + 3, sizeof(char *));
+        char **new_argv = calloc((size_t)argc + 5, sizeof(char *));
         if (!new_argv) return -1;
 
         int n = 0;
@@ -4917,6 +5305,11 @@ static int reexec_with_privilege(int argc, char *argv[]) {
             new_argv[n++] = i == 0 ? app_exe_path : argv[i];
         }
         new_argv[n++] = "--sudo-mode";
+        const char *user_path = getenv("PATH");
+        if (user_path && strlen(user_path) <= 8192) {
+            new_argv[n++] = "--windows-tool-path";
+            new_argv[n++] = (char *)user_path;
+        }
         new_argv[n] = NULL;
 
         fprintf(stderr, "Administrator privileges are required to write disk images. Trying %s...\n", tools[t]);
@@ -4955,7 +5348,7 @@ void print_usage(const char *prog) {
     printf("\nSupported image formats:\n");
     printf("  Raw byte streams: ISO, IMG, RAW\n");
     printf("  Single-file compressed byte streams: XZ, GZ, BZ2, ZSTD, LZ4\n");
-    printf("  Windows installer ISOs: Linux file-copy mode (requires tools)\n");
+    printf("  Windows installer ISOs: FAT32 UEFI media (requires 7-Zip, mtools, wimlib for large images)\n");
     printf("  DMG, VHD, VDI, VMDK, QCOW, ZIP and WIM require conversion first.\n");
     printf("\nDisk-write backends (platform validation required):\n");
     printf("  Linux, macOS, FreeBSD, OpenBSD, NetBSD, DragonFly BSD.\n");
@@ -5023,7 +5416,7 @@ int cli_write(const char *image_path, const char *device_path,
         }
     }
     if (app.image.is_windows && !windows_mode_supported()) {
-        fprintf(stderr, "Error: Windows installer USB mode requires Linux. Use --raw explicitly for a raw copy.\n");
+        fprintf(stderr, "Error: Windows installer mode is unavailable on this host. Use --raw explicitly for a raw copy.\n");
         return 1;
     }
     app.selected_device = NULL;
@@ -5064,7 +5457,7 @@ int cli_write(const char *image_path, const char *device_path,
     format_size(target->size, dev_size, sizeof(dev_size));
     printf("Image:  %s (%s, %s)\n", image_path, img_size, get_image_type_name(app.image.type));
     printf("Device: %s (%s, %s)\n", device_path, dev_size, target->model);
-    if (app.image.is_windows) printf("Mode:   Windows installer USB (FAT32 and file copy)\n");
+    if (app.image.is_windows) printf("Mode:   Windows installer USB (FAT32, UEFI)\n");
     else if (app.image.compressed) printf("Mode:   Decompress while writing (%s)\n", get_image_type_name(app.image.type));
     else printf("Mode:   Raw disk image write\n");
     if (!skip_confirm) {
@@ -5138,6 +5531,8 @@ int main(int argc, char *argv[]) {
     setlocale(LC_ALL, "");
     /* The GUI and elevated writer exchange numeric progress in a fixed format. */
     setlocale(LC_NUMERIC, "C");
+    if (argc > 1 && !strcmp(argv[1], WINDOWS_WORKER_ARG))
+        return prepare_windows_volume_main(argc, argv);
 
 #ifndef CLI_MODE
     if (argc > 1 && strcmp(argv[1], "--sudo-askpass") == 0)
@@ -5209,6 +5604,11 @@ int main(int argc, char *argv[]) {
             cli_expected_target = argv[++i];
         } else if (strcmp(argv[i], "--expect-image") == 0 && i + 1 < argc) {
             cli_expected_image = argv[++i];
+        } else if (strcmp(argv[i], "--windows-tool-path") == 0 && i + 1 < argc) {
+            /* Only the credential-dropped Windows preparation child sees this
+             * search path. All elevated disk commands use trusted_command(). */
+            cli_windows_tool_path = argv[++i];
+            if (strlen(cli_windows_tool_path) > 8192) return 2;
         } else if (strcmp(argv[i], "-V") == 0 || strcmp(argv[i], "--verify") == 0) {
             verify = 1;
         } else if ((strcmp(argv[i], "-b") == 0 || strcmp(argv[i], "--blocksize") == 0) 
@@ -5276,7 +5676,7 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         if (force_windows && !windows_mode_supported()) {
-            fprintf(stderr, "Error: Windows installer USB mode requires Linux.\n");
+            fprintf(stderr, "Error: Windows installer mode is unavailable on this host.\n");
             return 1;
         }
         
@@ -5301,23 +5701,28 @@ int main(int argc, char *argv[]) {
     }
     
 #ifndef CLI_MODE
-    if (!app.is_root) {
-        fprintf(stderr, 
-            "Warning: Running without root privileges. Some devices may not be accessible.\n");
-    }
-    
+    g_set_application_name("UnixImage");
     gtk_disable_setlocale();
     if (!gtk_init_check(NULL, NULL)) {
         fprintf(stderr, "Cannot open the graphical display. Use --cli with an image and device, or --list.\n");
         pthread_mutex_destroy(&app.mutex);
         return 1;
     }
-    create_gui();
-    if (image_file) queue_image_probe(image_file);
+    gui_application = gtk_application_new("com.robertflexx.uniximage",
+                                          G_APPLICATION_NON_UNIQUE | G_APPLICATION_HANDLES_OPEN);
+    GSimpleAction *quit = g_simple_action_new("quit", NULL);
+    g_signal_connect(quit, "activate", G_CALLBACK(gui_quit_action), NULL);
+    g_action_map_add_action(G_ACTION_MAP(gui_application), G_ACTION(quit));
+    g_object_unref(quit);
+    g_signal_connect(gui_application, "activate", G_CALLBACK(gui_activate), image_file);
+    g_signal_connect(gui_application, "open", G_CALLBACK(gui_open), NULL);
     g_timeout_add(200, gui_signal_poll, NULL);
-    gtk_main();
+    int gui_result = g_application_run(G_APPLICATION(gui_application), 1, argv);
     if (app.image_cancellable) g_cancellable_cancel(app.image_cancellable);
     g_clear_object(&app.image_cancellable);
+    g_clear_object(&gui_application);
+    pthread_mutex_destroy(&app.mutex);
+    return gui_result;
 #else
     print_usage(argv[0]);
 #endif

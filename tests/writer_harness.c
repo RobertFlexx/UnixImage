@@ -126,24 +126,54 @@ static int test_stop_reader(void) {
     return 0;
 }
 
-#if defined(__linux__)
-static int test_windows_tree(const char *source, const char *target, const char *skip) {
-    unsigned char *buffer = malloc(COPY_BLOCK_SIZE);
-    if (!buffer) return 1;
-    uint64_t total = 0, copied = 0;
-    int rc = count_bytes_in_dir_excluding(source, skip, &total, &app.ctx);
-    if (rc == 0) {
-        app.ctx.mode = WRITE_MODE_WINDOWS;
-        app.ctx.bytes_total = total;
-        start_transfer_progress(&app.ctx, STATE_WRITING);
-        rc = copy_tree_excluding(source, target, skip, &app.ctx, buffer, &copied);
+static int test_windows_media(const char *source, const char *destination,
+                              uint32_t sector, uint64_t capacity, partition_scheme_t scheme) {
+    int image_fd = open(source, O_RDONLY | O_CLOEXEC);
+    if (image_fd < 0) return 40;
+    device_t target = {0};
+    target.size = capacity;
+    target.sector_size = sector;
+    app.ctx.mode = WRITE_MODE_WINDOWS;
+    app.ctx.block_size = DEFAULT_BLOCK_SIZE;
+    app.ctx.partition_scheme = scheme;
+    app.ctx.verify = 1;
+    windows_volume_t volume;
+    if (prepare_windows_volume(image_fd, &target, &app.ctx, &volume)) {
+        fprintf(stderr, "%s\n", app.ctx.message);
+        close(image_fd);
+        return 42;
     }
-    free(buffer);
-    return rc == 0 && copied == total ? 0 : 2;
+    close(image_fd);
+    int dst = open(destination, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (dst < 0 || ftruncate(dst, (off_t)capacity)) { close(volume.fd); return 43; }
+    int rc = write_windows_media_fd(dst, &volume, capacity, sector, &app.ctx);
+    if (rc) fprintf(stderr, "%s\n", app.ctx.message);
+    close(volume.fd);
+    close(dst);
+    return rc ? 44 : 0;
 }
-#endif
+
+static int test_windows_split(const char *work, const char *sources, const char *install) {
+    if (geteuid() == 0) {
+        uid_t uid;
+        gid_t gid;
+        char home[MAX_PATH_LEN];
+        if (staging_account(&uid, &gid, home)) return 3;
+        char *const args[] = {app_exe_path, "windows-split", (char *)work, (char *)sources, (char *)install, NULL};
+        extern char **environ;
+        pid_t pid = spawn_stage_process(app_exe_path, args, environ, uid, gid, -1, -1);
+        return pid > 0 && wait_stage_process(pid, -1, NULL) == 0 ? 0 : 4;
+    }
+    if (split_windows_image(work, sources, install, 0, 1)) return 1;
+    char first[MAX_PATH_LEN];
+    if (windows_child(first, sources, "install.swm", 0) || !valid_wim_parts(sources, first, 2)) return 2;
+    return 0;
+}
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], WINDOWS_WORKER_ARG))
+        return uniximage_application_main(argc, argv);
+    remember_executable_path(argv[0]);
     pthread_mutex_init(&app.mutex, NULL);
     atomic_init(&app.ctx.cancelled, 0);
     if (argc == 2 && !strcmp(argv[1], "capture")) return test_capture();
@@ -151,10 +181,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "stop-reader")) return test_stop_reader();
     if (argc == 3 && !strcmp(argv[1], "inspect")) return test_inspect(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "cancel")) return test_cancellation_channel(argv[2]);
-#if defined(__linux__)
-    if (argc == 5 && !strcmp(argv[1], "windows-tree"))
-        return test_windows_tree(argv[2], argv[3], argv[4]);
-#endif
+    if (argc == 7 && !strcmp(argv[1], "windows-media"))
+        return test_windows_media(argv[2], argv[3], (uint32_t)strtoul(argv[4], NULL, 10),
+                                  strtoull(argv[5], NULL, 10), (partition_scheme_t)atoi(argv[6]));
+    if (argc == 5 && !strcmp(argv[1], "windows-split"))
+        return test_windows_split(argv[2], argv[3], argv[4]);
     if (argc == 8 && !strcmp(argv[1], "copy"))
         return test_transfer(argv[2], argv[3], (size_t)strtoull(argv[4], NULL, 10),
                              (size_t)strtoull(argv[5], NULL, 10), strtoull(argv[6], NULL, 10), atoi(argv[7]));

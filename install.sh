@@ -15,8 +15,10 @@ CC=${CC:-cc}
 CPPFLAGS=${CPPFLAGS:-}
 CFLAGS=${CFLAGS--O2}
 LDFLAGS=${LDFLAGS:-}
+GUI_LDFLAGS=${GUI_LDFLAGS:-}
 LDLIBS=${LDLIBS:-}
 GUI=${GUI:-auto}
+WINDOWS_TOOLS=no
 platform=$(uname -s)
 architecture=$(uname -m)
 
@@ -29,11 +31,12 @@ UnixImage installer
   ./install.sh                  Install GTK3 GUI when available and the CLI
   ./install.sh --gui            Require the GUI
   ./install.sh --cli-only       Install only the CLI
+  ./install.sh --windows-tools  Install the Windows ISO utilities if needed
   ./install.sh --prefix PATH    Install in an absolute directory
   ./install.sh --ref TAG        Build from a GitHub tag, branch, or commit
 
 Environment: GUI=auto|yes|no, INSTALL_PREFIX, DESTDIR, UNIXIMAGE_REF,
-             CC, CPPFLAGS, CFLAGS, LDFLAGS, LDLIBS, PKG_CONFIG, TMPDIR.
+             CC, CPPFLAGS, CFLAGS, LDFLAGS, GUI_LDFLAGS, LDLIBS, PKG_CONFIG, TMPDIR.
 HELP
 }
 while [ "$#" -gt 0 ]; do
@@ -41,6 +44,7 @@ while [ "$#" -gt 0 ]; do
         --help|-h) usage; exit 0 ;;
         --gui) GUI=yes ;;
         --cli-only) GUI=no ;;
+        --windows-tools) WINDOWS_TOOLS=yes ;;
         --prefix)
             [ "$#" -ge 2 ] || fail '--prefix requires an absolute path'
             INSTALL_PREFIX=$2; shift ;;
@@ -80,27 +84,121 @@ while [ "$n" -lt 100 ]; do
 done
 [ -n "$build_dir" ] || { echo 'Cannot create build directory' >&2; exit 1; }
 
-if [ -z "$SOURCE_DIR" ]; then
-    step "Downloading source ($SOURCE_REF)"
-    SOURCE_DIR=$build_dir
-    source_url=https://raw.githubusercontent.com/RobertFlexx/UnixImage/$SOURCE_REF/uniximage.c
+download() {
+    url=$1 destination=$2
     if command -v curl >/dev/null 2>&1; then
-        curl --fail --location --silent --show-error --retry 3 --output "$SOURCE_DIR/uniximage.c" "$source_url"
+        curl --fail --location --silent --show-error --retry 3 --output "$destination" "$url"
     elif command -v fetch >/dev/null 2>&1; then
-        fetch -o "$SOURCE_DIR/uniximage.c" "$source_url"
+        fetch -o "$destination" "$url"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$SOURCE_DIR/uniximage.c" "$source_url"
-    elif [ "$platform" = OpenBSD ] && command -v ftp >/dev/null 2>&1; then
-        ftp -o "$SOURCE_DIR/uniximage.c" "$source_url"
+        wget -q -O "$destination" "$url"
+    elif command -v ftp >/dev/null 2>&1; then
+        ftp -o "$destination" "$url"
     else
         fail 'Install curl, fetch, or wget, or run the installer from a source checkout.'
     fi
+}
+
+if [ -z "$SOURCE_DIR" ]; then
+    step "Downloading source ($SOURCE_REF)"
+    SOURCE_DIR=$build_dir
+    download "https://raw.githubusercontent.com/RobertFlexx/UnixImage/$SOURCE_REF/uniximage.c" "$SOURCE_DIR/uniximage.c"
     [ -s "$SOURCE_DIR/uniximage.c" ] || fail 'The source download is empty.'
+fi
+
+windows_tools_present() {
+    (command -v 7zz >/dev/null 2>&1 || command -v 7z >/dev/null 2>&1) &&
+        command -v mformat >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1 &&
+        command -v wimlib-imagex >/dev/null 2>&1
+}
+
+run_admin() {
+    if [ "$(id -u)" -eq 0 ]; then "$@"
+    elif command -v sudo >/dev/null 2>&1; then sudo "$@"
+    elif command -v doas >/dev/null 2>&1; then doas "$@"
+    else fail 'Install sudo or doas, or run the package manager as administrator.'
+    fi
+}
+
+build_missing_windows_tools() {
+    helper="$SOURCE_DIR/scripts/build-windows-tools.sh"
+    if [ ! -f "$helper" ]; then
+        helper="$build_dir/build-windows-tools.sh"
+        download "https://raw.githubusercontent.com/RobertFlexx/UnixImage/$SOURCE_REF/scripts/build-windows-tools.sh" "$helper"
+    fi
+    if [ "$(id -u)" -eq 0 ]; then tools_prefix=/usr/local
+    else tools_prefix=$HOME/.local
+    fi
+    WINDOWS_TOOLS_PREFIX="$tools_prefix" /bin/sh "$helper"
+    PATH="$tools_prefix/bin:$PATH"
+    export PATH
+}
+
+if [ "$WINDOWS_TOOLS" = yes ]; then
+    step 'Checking Windows installer utilities (7-Zip, mtools, wimlib)'
+    PATH="/opt/homebrew/bin:/opt/local/bin:/usr/pkg/bin:$HOME/.local/bin:$PATH"
+    export PATH
+    if ! windows_tools_present; then
+        case "$platform" in
+            Darwin)
+                if [ "$architecture" = arm64 ] && command -v brew >/dev/null 2>&1; then
+                    brew install sevenzip mtools wimlib
+                elif command -v port >/dev/null 2>&1; then run_admin "$(command -v port)" install 7zip mtools wimlib
+                elif command -v 7zz >/dev/null 2>&1 || command -v 7z >/dev/null 2>&1; then build_missing_windows_tools
+                else fail 'Install 7-Zip with MacPorts or conda-forge on Intel macOS, then rerun --windows-tools.'
+                fi ;;
+            FreeBSD|DragonFly) run_admin pkg install -y 7-zip mtools wimlib ;;
+            OpenBSD)
+                run_admin pkg_add -I 7zip mtools gmake
+                build_missing_windows_tools ;;
+            NetBSD)
+                if command -v pkgin >/dev/null 2>&1; then run_admin "$(command -v pkgin)" -y install p7zip mtools wimlib
+                else run_admin pkg_add p7zip mtools wimlib
+                fi ;;
+            Linux)
+                if command -v apt-get >/dev/null 2>&1; then
+                    archive=p7zip-full
+                    if apt-cache show 7zip >/dev/null 2>&1; then archive=7zip; fi
+                    if ! run_admin apt-get install -y "$archive" mtools wimtools; then
+                        run_admin apt-get update
+                        run_admin apt-get install -y "$archive" mtools wimtools
+                    fi
+                elif command -v dnf >/dev/null 2>&1; then run_admin dnf install -y 7zip mtools wimlib-utils
+                elif command -v pacman >/dev/null 2>&1; then run_admin pacman -S --needed 7zip mtools wimlib
+                elif command -v apk >/dev/null 2>&1; then run_admin apk add 7zip mtools wimlib
+                else fail 'Install 7-Zip, mtools and wimlib with your system package manager.'
+                fi ;;
+            *) fail 'Install 7-Zip, mtools and wimlib with your system package manager.' ;;
+        esac
+    fi
+    windows_tools_present || fail 'One or more Windows installer utilities are still missing.'
+    # Finder and sudo may start with a shorter PATH than an activated conda
+    # environment. Keep its optional archive tool discoverable by the worker.
+    if [ -n "${CONDA_PREFIX:-}" ] && [ "$(id -u)" -ne 0 ]; then
+        for archive in 7zz 7z; do
+            if archive_path=$(command -v "$archive" 2>/dev/null); then
+                case "$archive_path" in
+                    "$CONDA_PREFIX"/bin/*)
+                        mkdir -p "$HOME/.local/bin"
+                        if [ ! -e "$HOME/.local/bin/$archive" ] && [ ! -L "$HOME/.local/bin/$archive" ]; then
+                            ln -s "$archive_path" "$HOME/.local/bin/$archive"
+                        fi ;;
+                esac
+                break
+            fi
+        done
+    fi
+    printf '  Windows installer utilities are ready.\n'
 fi
 
 gtk_dependency_hint() {
     case "$platform" in
-        Darwin) printf '  Install GTK3 with: brew install gtk+3 pkgconf\n' ;;
+        Darwin)
+            if [ "$architecture" = x86_64 ]; then
+                printf '  Intel macOS: use MacPorts (gtk3 +quartz pkgconfig) or conda-forge (gtk3 pkg-config).\n'
+                printf '  Apple Silicon: brew install gtk+3 pkgconf\n'
+            else printf '  Install GTK3 with: brew install gtk+3 pkgconf\n'
+            fi ;;
         FreeBSD|DragonFly) printf '  Install GTK3 with: pkg install gtk3 pkgconf\n' ;;
         OpenBSD) printf '  Install GTK3 with: pkg_add gtk+3\n' ;;
         NetBSD) printf '  Install GTK3 with: pkgin install gtk3+ pkgconf\n' ;;
@@ -186,8 +284,13 @@ if [ "$GUI" != no ]; then
     fi
     if "$PKG_CONFIG" --exists gtk+-3.0 2>/dev/null; then
         step 'Compiling GTK3 GUI'
+        gui_link_flags=
+        if [ "$platform" = Darwin ]; then
+            gtk_libdir=$("$PKG_CONFIG" --variable=libdir gtk+-3.0)
+            case "$gtk_libdir" in /*) gui_link_flags="-Wl,-rpath,$gtk_libdir" ;; esac
+        fi
         $CC $CPPFLAGS $CFLAGS $standard $threads $("$PKG_CONFIG" --cflags gtk+-3.0) \
-            "$SOURCE_DIR/uniximage.c" $LDFLAGS $("$PKG_CONFIG" --libs gtk+-3.0) \
+            "$SOURCE_DIR/uniximage.c" $LDFLAGS $GUI_LDFLAGS ${gui_link_flags:+"$gui_link_flags"} $("$PKG_CONFIG" --libs gtk+-3.0) \
             $threads $clock_lib $LDLIBS -o "$build_dir/uniximage"
         GUI_BUILT=1
     elif [ "$GUI" = yes ]; then
@@ -226,9 +329,10 @@ if [ "$platform" = Darwin ] && [ "$GUI_BUILT" -eq 1 ]; then
     bundle="$build_dir/UnixImage.app"
     mkdir -p "$bundle/Contents/MacOS"
     cp "$build_dir/uniximage" "$bundle/Contents/MacOS/UnixImage"
-    chmod 755 "$bundle/Contents/MacOS/UnixImage"
+    cp "$build_dir/uniximage-cli" "$bundle/Contents/MacOS/uniximage-cli"
+    chmod 755 "$bundle/Contents/MacOS/UnixImage" "$bundle/Contents/MacOS/uniximage-cli"
     bundle_version=$("$build_dir/uniximage-cli" --version | sed -n '1s/^UnixImage v//p')
-    case "$bundle_version" in ''|*[!0-9.]*) bundle_version=2.5.0 ;; esac
+    case "$bundle_version" in ''|*[!0-9.]*) bundle_version=2.6.0 ;; esac
     cat > "$bundle/Contents/Info.plist" <<EOF_PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -244,12 +348,14 @@ if [ "$platform" = Darwin ] && [ "$GUI_BUILT" -eq 1 ]; then
     <key>CFBundleVersion</key><string>$bundle_version</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSRequiresAquaSystemAppearance</key><false/>
 </dict>
 </plist>
 EOF_PLIST
     chmod 755 "$bundle" "$bundle/Contents" "$bundle/Contents/MacOS"
     chmod 644 "$bundle/Contents/Info.plist"
     if command -v codesign >/dev/null 2>&1; then
+        codesign --force --sign - "$bundle/Contents/MacOS/uniximage-cli" || :
         codesign --force --sign - "$bundle" || printf '  Local bundle signing was unavailable.\n' >&2
     fi
 fi
@@ -338,4 +444,7 @@ if [ -z "$DESTDIR" ]; then
     case ":${PATH:-}:" in *":$INSTALL_PREFIX/bin:"*) ;; *)
         printf '  Add %s/bin to PATH to use the commands from any directory.\n' "$INSTALL_PREFIX" ;;
     esac
+    if ! windows_tools_present; then
+        printf '  Windows ISO support: rerun with --windows-tools to install the optional utilities.\n'
+    fi
 fi

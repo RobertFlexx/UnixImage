@@ -2,6 +2,9 @@
 import fcntl
 import gzip
 import os
+import struct
+import shutil
+import zlib
 from pathlib import Path
 import subprocess
 import sys
@@ -17,6 +20,8 @@ class WriterTests(unittest.TestCase):
     def setUpClass(cls):
         cls.build = tempfile.TemporaryDirectory(prefix='uniximage-writer-tests-')
         cls.addClassCleanup(cls.build.cleanup)
+        # Root-owned CI VMs launch the staging worker as the nobody account.
+        os.chmod(cls.build.name, 0o755)
         cls.harness = Path(cls.build.name) / 'writer-harness'
         result = subprocess.run(
             ['cc', '-O2', str(ROOT / 'tests/writer_harness.c'), '-pthread', '-o', str(cls.harness)],
@@ -33,8 +38,9 @@ class WriterTests(unittest.TestCase):
         env = dict(os.environ)
         env.pop('SUDO_UID', None)
         env.pop('PKEXEC_UID', None)
+        env.pop('DOAS_USER', None)
         result = subprocess.run([str(self.harness), *map(str, args)], env=env,
-                                capture_output=True, text=True, timeout=15)
+                                capture_output=True, text=True, timeout=90)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result.stdout
 
@@ -100,20 +106,220 @@ class WriterTests(unittest.TestCase):
     def test_stop_stalled_pipe_reader(self):
         self.run_harness('stop-reader')
 
-    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux Windows installer backend')
-    def test_windows_file_copy_tree(self):
-        source = self.base / 'source'
-        (source / 'sources').mkdir(parents=True)
-        (source / 'sources' / 'boot.wim').write_bytes(b'boot payload' * 300_000)
-        skipped = source / 'sources' / 'install.wim'
-        skipped.write_bytes(b'installation image to split')
-        (source / 'setup.exe').write_bytes(b'setup')
-        destination = self.base / 'destination'
-        self.run_harness('windows-tree', source, destination, skipped)
-        self.assertEqual((destination / 'sources' / 'boot.wim').read_bytes(),
-                         (source / 'sources' / 'boot.wim').read_bytes())
-        self.assertEqual((destination / 'setup.exe').read_bytes(), b'setup')
-        self.assertFalse((destination / 'sources' / 'install.wim').exists())
+    def make_windows_files(self):
+        # A small structural fixture, containing no Microsoft binaries or data.
+        wim = bytearray(208)
+        wim[:8] = b'MSWIM\0\0\0'
+        struct.pack_into('<II', wim, 8, 208, 0x10d00)
+        wim[24:40] = b'UnixImageTestWIM'
+        struct.pack_into('<HHI', wim, 40, 1, 1, 1)
+        pe = bytearray(256)
+        pe[:2] = b'MZ'
+        struct.pack_into('<I', pe, 60, 64)
+        pe[64:68] = b'PE\0\0'
+        struct.pack_into('<H', pe, 68, 0x8664)
+        struct.pack_into('<H', pe, 84, 112)
+        struct.pack_into('<H', pe, 88, 0x20b)
+        struct.pack_into('<H', pe, 156, 10)
+        return {'SOURCES/BOOT.WIM': bytes(wim), 'SOURCES/INSTALL.WIM': bytes(wim),
+                'EFI/BOOT/BOOTX64.EFI': bytes(pe), 'SETUP.EXE': b'fixture setup',
+                'SOURCES/EXTRA.TXT': b'Extra installer asset\n' * 5000}
+
+    def make_iso(self, path, files):
+        # A minimal ISO 9660 volume with both byte orders and directory tables.
+        block = 2048
+        dirs = {'': (20, 1), 'EFI': (21, 1), 'SOURCES': (22, 1), 'EFI/BOOT': (23, 2)}
+
+        def both16(n):
+            return struct.pack('<H', n) + struct.pack('>H', n)
+
+        def both32(n):
+            return struct.pack('<I', n) + struct.pack('>I', n)
+
+        def record(name, lba, size, directory=False):
+            length = 33 + len(name) + (len(name) % 2 == 0)
+            result = bytearray(length)
+            result[0] = length
+            result[2:10] = both32(lba)
+            result[10:18] = both32(size)
+            result[18:25] = bytes([126, 1, 1, 0, 0, 0, 0])
+            result[25] = 2 if directory else 0
+            result[28:32] = both16(1)
+            result[32] = len(name)
+            result[33:33 + len(name)] = name
+            return result
+
+        extents = {}
+        next_block = 24
+        for name, data in files.items():
+            extents[name] = (next_block, len(data))
+            next_block += (len(data) + block - 1) // block
+        image = bytearray(next_block * block)
+        pvd = memoryview(image)[16 * block:17 * block]
+        pvd[:7] = b'\x01CD001\x01'
+        pvd[8:40] = b'UNIXIMAGE'.ljust(32, b' ')
+        pvd[40:72] = b'WINDOWS TEST'.ljust(32, b' ')
+        pvd[80:88] = both32(next_block)
+        pvd[120:124] = both16(1)
+        pvd[124:128] = both16(1)
+        pvd[128:132] = both16(block)
+        tables = []
+        for endian in ('<', '>'):
+            table = bytearray()
+            for name, (lba, parent) in dirs.items():
+                ident = name.rsplit('/', 1)[-1].encode() or b'\0'
+                table += bytes([len(ident), 0]) + struct.pack(endian + 'IH', lba, parent) + ident
+                if len(ident) % 2:
+                    table += b'\0'
+            tables.append(table)
+        pvd[132:140] = both32(len(tables[0]))
+        struct.pack_into('<I', pvd, 140, 18)
+        struct.pack_into('>I', pvd, 148, 19)
+        pvd[156:190] = record(b'\0', 20, block, True)
+        pvd[881] = 1
+        image[17 * block:17 * block + 7] = b'\xffCD001\x01'
+        for i, table in enumerate(tables):
+            image[(18 + i) * block:(18 + i) * block + len(table)] = table
+        for directory, (lba, _) in dirs.items():
+            parent = directory.rpartition('/')[0]
+            contents = record(b'\0', lba, block, True) + record(b'\x01', dirs[parent][0], block, True)
+            for name, (child, _) in dirs.items():
+                if name and name.rpartition('/')[0] == directory:
+                    contents += record(name.rsplit('/', 1)[-1].encode(), child, block, True)
+            for name, (child, size) in extents.items():
+                if name.rpartition('/')[0] == directory:
+                    contents += record((name.rsplit('/', 1)[-1] + ';1').encode(), child, size)
+            image[lba * block:lba * block + len(contents)] = contents
+        for name, data in files.items():
+            offset = extents[name][0] * block
+            image[offset:offset + len(data)] = data
+        path.write_bytes(image)
+
+    def require_windows_tools(self):
+        if not (shutil.which('7zz') or shutil.which('7z')) or not shutil.which('mformat') or not shutil.which('mcopy'):
+            if os.environ.get('UNIXIMAGE_REQUIRE_WINDOWS_TESTS') == '1':
+                self.fail('Windows media test dependencies are missing')
+            self.skipTest('7-Zip and mtools are required')
+
+    def check_partition(self, path, sector, capacity, scheme):
+        with path.open('rb') as disk:
+            mbr = disk.read(sector)
+            self.assertEqual(mbr[510:512], b'\x55\xaa')
+            start, sectors = struct.unpack_from('<II', mbr, 454)
+            if scheme == 1:
+                self.assertEqual(mbr[450], 0xef)
+                self.assertEqual(start * sector, 1024 * 1024)
+                self.assertGreater(sectors, 0)
+            else:
+                self.assertEqual(mbr[450], 0xee)
+                self.assertEqual(start, 1)
+                disk.seek(sector)
+                header = bytearray(disk.read(sector))
+                self.assertEqual(header[:8], b'EFI PART')
+                size, checksum = struct.unpack_from('<II', header, 12)
+                struct.pack_into('<I', header, 16, 0)
+                self.assertEqual(zlib.crc32(header[:size]), checksum)
+                last = capacity // sector - 1
+                self.assertEqual(struct.unpack_from('<QQ', header, 24), (1, last))
+                entry_lba, count, entry_size, entries_crc = struct.unpack_from('<QIII', header, 72)
+                disk.seek(entry_lba * sector)
+                entries = disk.read(count * entry_size)
+                self.assertEqual(zlib.crc32(entries), entries_crc)
+                self.assertEqual(entries[:16].hex(), '28732ac11ff8d211ba4b00a0c93ec93b')
+                begin, end = struct.unpack_from('<QQ', entries, 32)
+                self.assertEqual(begin * sector, 1024 * 1024)
+                self.assertGreater(end, begin)
+                disk.seek(last * sector)
+                backup = bytearray(disk.read(sector))
+                self.assertEqual(backup[:8], b'EFI PART')
+                bsize, bcrc = struct.unpack_from('<II', backup, 12)
+                struct.pack_into('<I', backup, 16, 0)
+                self.assertEqual(zlib.crc32(backup[:bsize]), bcrc)
+                self.assertEqual(struct.unpack_from('<QQ', backup, 24), (last, 1))
+                backup_lba = struct.unpack_from('<Q', backup, 72)[0]
+                disk.seek(backup_lba * sector)
+                self.assertEqual(disk.read(len(entries)), entries)
+            disk.seek(1024 * 1024)
+            bpb = disk.read(512)
+            self.assertEqual(struct.unpack_from('<H', bpb, 11)[0], sector)
+            self.assertEqual(bpb[82:90], b'FAT32   ')
+            self.assertEqual(bpb[510:512], b'\x55\xaa')
+
+    def test_windows_installer_fat32_mbr_and_gpt(self):
+        self.require_windows_tools()
+        files = self.make_windows_files()
+        iso = self.base / 'windows.iso'
+        self.make_iso(iso, files)
+        self.assertIn('ISO 9660|3|', self.run_harness('inspect', iso))
+        for scheme, sector, capacity in ((1, 512, 128 << 20), (2, 4096, 512 << 20)):
+            with self.subTest(scheme=scheme, sector=sector):
+                disk = self.base / f'media-{sector}.img'
+                self.run_harness('windows-media', iso, disk, sector, capacity, scheme)
+                self.check_partition(disk, sector, capacity, scheme)
+                for name, data in files.items():
+                    result = subprocess.run(['mcopy', '-i', f'{disk}@@1048576', '::/' + name, '-'],
+                                            capture_output=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+                    self.assertEqual(result.stdout, data)
+                disk.unlink()
+
+    def test_windows_invalid_iso_keeps_target_intact(self):
+        self.require_windows_tools()
+        files = self.make_windows_files()
+        del files['EFI/BOOT/BOOTX64.EFI']
+        iso = self.base / 'invalid.iso'
+        self.make_iso(iso, files)
+        target = self.base / 'existing.img'
+        target.write_bytes(b'preserve this data')
+        self.run_harness('windows-media', iso, target, 512, 128 << 20, 0, expected=42)
+        self.assertEqual(target.read_bytes(), b'preserve this data')
+        self.make_iso(iso, self.make_windows_files())
+        self.run_harness('windows-media', iso, target, 512, 32 << 20, 0, expected=42)
+        self.assertEqual(target.read_bytes(), b'preserve this data')
+
+    def test_windows_udf_media(self):
+        self.require_windows_tools()
+        files = self.make_windows_files()
+        iso = self.base / 'udf.iso'
+        # Generated with hdiutil makehybrid -udf from the synthetic files above.
+        iso.write_bytes(gzip.decompress((ROOT / 'tests/fixtures/windows-udf.iso.gz').read_bytes()))
+        self.assertIn('ISO 9660|3|', self.run_harness('inspect', iso))
+        disk = self.base / 'udf-media.img'
+        self.run_harness('windows-media', iso, disk, 512, 128 << 20, 0)
+        self.check_partition(disk, 512, 128 << 20, 0)
+        result = subprocess.run(['mcopy', '-i', f'{disk}@@1048576', '::/sources/extra.txt', '-'],
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+        self.assertEqual(result.stdout, files['SOURCES/EXTRA.TXT'])
+
+    def test_windows_wim_split_parts(self):
+        if not shutil.which('wimlib-imagex'):
+            if os.environ.get('UNIXIMAGE_REQUIRE_WINDOWS_TESTS') == '1':
+                self.fail('wimlib-imagex is required for the split test')
+            self.skipTest('wimlib-imagex unavailable')
+        work = self.base / 'split-work'
+        source = work / 'payload'
+        sources = work / 'sources'
+        source.mkdir(parents=True)
+        sources.mkdir()
+        # Distinct resources ensure the small part limit creates multiple SWMs.
+        for n in range(3):
+            (source / f'payload-{n}').write_bytes(os.urandom(700 * 1024))
+        install = sources / 'install.wim'
+        subprocess.run(['wimlib-imagex', 'capture', str(source), str(install), 'Fixture', '--compress=none'],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
+        if os.geteuid() == 0:
+            import pwd
+            account = pwd.getpwnam('nobody')
+            os.chmod(self.base, 0o755)
+            for path in (work, sources, install):
+                os.chown(path, account.pw_uid, account.pw_gid)
+        self.run_harness('windows-split', work, sources, install)
+        self.assertFalse(install.exists())
+        parts = sorted(sources.glob('install*.swm'))
+        self.assertGreaterEqual(len(parts), 2)
+        subprocess.run(['wimlib-imagex', 'verify', str(sources / 'install.swm'), '--ref=' + str(sources / '*.swm')],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
 
 
 if __name__ == '__main__':

@@ -32,6 +32,14 @@ Install the GTK GUI explicitly, or install just the CLI:
 ./install.sh --cli-only
 ```
 
+To install the optional Windows ISO utilities along with UnixImage:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/RobertFlexx/UnixImage/main/install.sh | sh -s -- --windows-tools
+```
+
+The installer uses the local package manager for 7-Zip, mtools and wimlib. On systems without a packaged WIM utility, it can build the checksum-pinned upstream release.
+
 After a tagged release has been published, its standalone installer is available at:
 
 ```sh
@@ -46,7 +54,8 @@ The CLI requires a C compiler with C11 atomics, POSIX threads and 64-bit file of
 
 | System | GUI build dependencies |
 | --- | --- |
-| macOS | `xcode-select --install` if needed, then `brew install gtk+3 pkgconf` |
+| Apple Silicon macOS | `xcode-select --install` if needed, then `brew install gtk+3 pkgconf` |
+| Intel macOS | Xcode Command Line Tools and conda-forge's prebuilt Quartz GTK3, or MacPorts `gtk3 +quartz pkgconfig` |
 | Debian / Ubuntu | `sudo apt install build-essential libgtk-3-dev pkg-config` |
 | Fedora / RHEL | `sudo dnf install gcc gtk3-devel pkgconf-pkg-config` |
 | Arch Linux | `sudo pacman -S base-devel gtk3 pkgconf` |
@@ -63,7 +72,7 @@ INSTALL_PREFIX="$HOME/.local" GUI=no ./install.sh
 INSTALL_PREFIX=/usr DESTDIR="$PWD/stage" ./install.sh
 ```
 
-`CC`, `CPPFLAGS`, `CFLAGS`, `LDFLAGS`, `LDLIBS`, `PKG_CONFIG`, and `TMPDIR` are honored. Compiler flag variables are split into shell words. Use a compiler wrapper for compiler paths or individual flags containing spaces. The install prefix and staging directory must be absolute paths.
+`CC`, `CPPFLAGS`, `CFLAGS`, `LDFLAGS`, `GUI_LDFLAGS`, `LDLIBS`, `PKG_CONFIG`, and `TMPDIR` are honored. Compiler flag variables are split into shell words. Use a compiler wrapper for compiler paths or individual flags containing spaces. The install prefix and staging directory must be absolute paths.
 
 ## Building from source
 
@@ -85,13 +94,22 @@ cc -O2 -DCLI_MODE -o uniximage-cli uniximage.c -pthread
 
 ### macOS
 
-Install GTK3 with Homebrew and compile from a regular terminal:
+On Apple Silicon, install GTK3 with Homebrew and compile from a regular terminal.
 
 ```sh
 brew install gtk+3 pkgconf
 make
 ./uniximage
 ```
+
+On Intel macOS, Homebrew no longer provides Intel GTK3 bottles. A native Quartz build is available from conda-forge. With [micromamba](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html) installed, create the environment and run the installer inside it.
+
+```sh
+micromamba create -n uniximage -c conda-forge 'gtk3=3.24.*' pkg-config 7zip
+micromamba run -n uniximage sh -c 'curl -fsSL https://raw.githubusercontent.com/RobertFlexx/UnixImage/main/install.sh | sh -s -- --gui --windows-tools --prefix "$HOME/.local"'
+```
+
+MacPorts also provides GTK's Quartz variant with `sudo port install gtk3 +quartz pkgconfig`. The supplied GUI application uses GTK's native macOS display backend and follows AppKit's effective light or dark appearance while running. [Conda-forge GTK3 build recipe](https://github.com/conda-forge/gtk3-feedstock) · [Apple appearance documentation](https://developer.apple.com/documentation/appkit/nsapplication/effectiveappearance)
 
 The macOS backend discovers external physical disks using Disk Utility metadata and writes through the faster raw `/dev/rdiskN` interface. Both `/dev/diskN` and `/dev/rdiskN` are accepted by the CLI. Internal disks are excluded from macOS discovery, and mounted system/APFS backing disks are protected.
 
@@ -105,9 +123,9 @@ open /usr/local/share/applications/UnixImage.app
 
 ### GUI
 
-Run `uniximage` as your regular desktop user. Browse for an image or paste its path into the image field and press Enter. Device discovery and image inspection run in the background. Select the destination, choose whether to verify, and confirm the write.
+Run `uniximage` as your regular desktop user. Browse for an image, drop a local file onto the image row, or paste its path and press Enter. Device discovery and image inspection run in the background. Select the destination, choose whether to verify, and confirm the write. Open Advanced options to change the block size, partition scheme or periodic flushes. The native primary modifier opens a file with O, refreshes drives with R, and closes the window with W.
 
-The GUI displays a GTK password prompt through sudo when administrator authentication is needed. Linux also supports a polkit/pkexec fallback. The elevated writer reports progress and can be cancelled from the regular GUI. Running the entire graphical application as root is unnecessary.
+The GUI follows the desktop GTK theme and the appearance portal on supporting Unix desktops. It displays a GTK password prompt through sudo when administrator authentication is needed. Linux also supports a polkit/pkexec fallback. On systems using doas, UnixImage can open an X11 terminal for authentication when xterm is available. The elevated standalone writer reports progress and can be cancelled from the regular GUI. [GTK settings](https://docs.gtk.org/gtk3/class.Settings.html) · [Desktop appearance portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html)
 
 ### CLI
 
@@ -136,11 +154,11 @@ Common options:
 
 | Option | Behavior |
 | --- | --- |
-| `-V`, `--verify` | Read the written raw image back and compare its bytes |
+| `-V`, `--verify` | Read back and compare the image bytes, including Windows media partition metadata |
 | `-b N`, `--blocksize N` | I/O block size in bytes, from 512 to 64 MiB |
 | `--extra-flush` | Periodic device flushes during writing |
 | `--raw` | Force a raw disk-image write |
-| `--windows` | Force Windows installer USB mode on Linux |
+| `--windows` | Force Windows UEFI installer mode on any supported host |
 | `--partition auto\|mbr\|gpt` | Partition scheme for Windows installer mode |
 | `-h`, `--help` | All command options |
 
@@ -150,12 +168,22 @@ Common options:
 | --- | --- |
 | ISO, IMG, RAW | Raw sector-by-sector writes |
 | XZ, GZ, BZ2, Zstandard, LZ4 | Streaming decompression and raw writes |
-| Windows installer ISO | FAT32 installer creation on Linux with optional large-WIM splitting |
+| Windows installer ISO | UEFI FAT32 installer creation on Linux, macOS and the supported BSDs |
 | DMG, VHD/VHDX, VDI, VMDK, QCOW/QCOW2, ZIP, WIM/SWM | Recognized containers that require conversion before raw writing |
 
 Compressed inputs require the corresponding decompressor. For example, on macOS install XZ, Zstandard and LZ4 with `brew install xz zstd lz4`. When installed by Homebrew under the regular user's ownership, these decompressors run with the invoking user's privileges through sudo.
 
-Windows installer mode requires Linux system tools including `parted`, `mkfs.vfat`, `mount`, `umount` and `losetup`. Install `wimlib-imagex` or the distribution's wimtools package to split installation WIMs larger than the FAT32 file-size limit. The installer mode validates the copied boot and installation files. Raw Windows ISO copying may produce media that cannot boot.
+### Windows installation media
+
+UnixImage recognizes Windows installer ISOs automatically and provides the same preparation workflow on Linux, macOS, FreeBSD, OpenBSD, NetBSD and DragonFly BSD. Use `--windows` or the GUI's Windows installer checkbox for an unusual ISO that the file-name heuristic misses.
+
+The operation creates a regular FAT32 image using 7-Zip's ISO/UDF support and mtools, checks the Windows setup files, WIM part headers and architecture-specific UEFI application, then writes the prepared volume and its partition metadata with the aligned raw writer. GPT is the automatic partition scheme. MBR selects an EFI system partition on an MBR disk. Actual media boot requires UEFI firmware and a Windows ISO matching the target computer's processor architecture. Legacy BIOS bootstrapping is outside this mode.
+
+Microsoft's FAT32 installer procedure requires WIM files over 4 GiB to be split into `install.swm`, `install2.swm`, and subsequent parts. UnixImage uses wimlib for that operation and converts an oversized ESD to a regular WIM before splitting. Independent WIM resources must fit in a FAT32 file. [Microsoft installation USB guidance](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/install-windows-from-a-usb-flash-drive?view=windows-11) · [wimlib splitting documentation](https://wimlib.net/man1/wimsplit.html)
+
+The unprivileged preparation process extracts the ISO and builds a temporary volume in `/var/tmp` or `/tmp`. Allow approximately twice the ISO's size in local free space, plus additional room for a large ESD conversion. The destination is opened for writing only after preparation validates successfully. The data partition is sized to fit the installation files with free space for FAT32; unused capacity on larger drives remains available for subsequent partitioning. Verification compares the complete staging volume and both partition metadata regions.
+
+Install the media utilities using `--windows-tools` or your host's package manager. On OpenBSD, the [pinned tool build script](scripts/build-windows-tools.sh) builds wimlib without its optional NTFS and FUSE dependencies. The design follows the removable-media boot rules in the UEFI specification and the FAT32/WIM approach used by WoeUSB. [UEFI partition format](https://uefi.org/specs/UEFI/2.10/05_GUID_Partition_Table_Format.html) · [UEFI media access](https://uefi.org/specs/UEFI/2.10/13_Protocols_Media_Access.html) · [WoeUSB](https://github.com/WoeUSB/WoeUSB) · [7-Zip](https://www.7-zip.org/) · [GNU mtools](https://www.gnu.org/software/mtools/manual/mtools.html)
 
 ## Performance and safety
 
@@ -172,14 +200,14 @@ Writing an image erases the selected destination. Verify its identity and capaci
 
 | Host | Disk backend | Build automation |
 | --- | --- | --- |
-| Linux | Raw block devices, mount and swap discovery, Windows installer mode | x86_64 and AArch64 |
+| Linux | Raw block devices, mount and swap discovery | x86_64 and AArch64 |
 | macOS | External physical raw disks, APFS-aware protection | Intel and Apple Silicon |
 | FreeBSD | GEOM devices and mount discovery | x86_64 |
 | OpenBSD | Raw whole-disk devices and disklabels | x86_64 |
 | NetBSD | Raw whole-disk devices, disk geometry and wedges | x86_64 |
 | DragonFly BSD | Native disk slice geometry and mount discovery | x86_64 |
 
-Previous versions were tested on Linux and FreeBSD. The build and regression workflow exercises Linux, macOS and the listed BSDs. Physical drive behavior depends on the OS, driver and media; automated tests use regular temporary files instead of erasing disks.
+Each listed host uses the same Windows UEFI media builder and the host-specific whole-disk backend. The build and regression workflow exercises Linux, macOS and the listed BSDs. Physical drive behavior depends on the OS, driver and media; automated tests use regular temporary files instead of erasing disks.
 
 Solaris/illumos and other Unix environments are experimental. Device listing may be available. Disk writes require an OS-specific backend that can check disk geometry, mounts and system-disk protection. Native Windows disk writing is outside the Unix backend.
 
@@ -187,16 +215,16 @@ Solaris/illumos and other Unix environments are experimental. Device listing may
 
 The [build and release workflow](.github/workflows/build-release.yml) builds the GUI and CLI, runs portability and streaming regressions, and packages each supported target. A pushed version tag matching `v*` publishes the binary archives, source archive, standalone installer and SHA-256 checksums after all builds pass.
 
-Routine Intel macOS checks build the CLI because Homebrew's GTK3 must be built from source on Intel. Tags and manual workflow runs build the full Intel GUI. The workflow caches Linux and Homebrew package downloads and prepared BSD build VMs to reduce repeated dependency downloads.
+Intel macOS checks use conda-forge's prebuilt Quartz GTK3 packages and cached native FAT/WIM tools. Linux caches package downloads and refreshes indexes when needed. Apple Silicon caches Homebrew downloads, and the BSD jobs cache prepared VMs. The NetBSD prepare script installs the matching, checksum-verified X11 sets required by GTK. [NetBSD installation sets](https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.0/amd64/INSTALL.html) · [VMActions caching](https://github.com/vmactions/netbsd-vm#10-cache-the-vm-image-after-prepare)
 
 To publish a new version after updating the source version:
 
 ```sh
-git tag v2.5.0
-git push origin v2.5.0
+git tag v2.6.0
+git push origin v2.6.0
 ```
 
-Binary archives contain the GTK and CLI executables, documentation, and desktop entry. macOS archives also include the application bundle. The GUI needs compatible GTK3 runtime libraries on the target system. The source installer is available for other architectures and OS versions.
+Binary archives contain the GTK and CLI executables, documentation, and desktop entry. macOS archives also include the application bundle. The Intel archive includes a packed native GTK runtime configured for installation into `/usr/local`. Other GUI archives require compatible GTK3 runtime libraries on the target system. Use the source installer for a different installation prefix, architecture or OS version.
 
 Run the regression suite locally:
 
@@ -204,15 +232,16 @@ Run the regression suite locally:
 make test
 ```
 
-GUI tests require a display, or `xvfb-run -a make test` on X11 systems. No test writes to a physical device. The test suite covers the installer, authentication launch arguments, macOS metadata parsing, file selection, sector padding, compressed streams, cancellation and verification.
+GUI tests require a display, or `xvfb-run -a make test` on X11 systems. No test writes to a physical device. The suite covers the installer, authentication launch and theme changes, asynchronous file selection, raw and compressed transfers, cancellation, verification, 512-byte and 4 KiB FAT32 media, MBR/GPT checksums, UDF extraction, WIM splitting and invalid Windows media preflight. The Windows tests require the optional media tools. Their fixture includes synthetic WIM and PE headers and no Microsoft installation files.
 
 ## Troubleshooting
 
-- **GTK3 missing on macOS:** Install `gtk+3` using Homebrew. The package name `gtk+` refers to GTK2, so `pkg-config --modversion gtk+-3.0` must report GTK3 before compiling the GUI.
+- **GTK3 missing on macOS:** Install `gtk+3` using Homebrew on Apple Silicon, or the native conda-forge/MacPorts GUI dependencies on Intel. The package name `gtk+` refers to GTK2, so `pkg-config --modversion gtk+-3.0` must report GTK3 before compiling the GUI.
 - **Browse or image selection is slow:** UnixImage uses the native file chooser where GTK supports it and inspects selected files in a background task. You can also enter a local image path and press Enter.
 - **GTK file chooser crashes:** If GTK reports an image-loader or SVG assertion, reinstall the distribution's gdk-pixbuf and librsvg loader packages, then rebuild the loader cache if your package manager does not do so.
 - **No external disk displayed:** Connect the disk and refresh. On macOS, `diskutil list` should show an external physical drive. On other Unix hosts, you may need permission to query the drive.
-- **Authentication fails:** Ensure sudo is installed and the desktop user is allowed to use it. Linux can also use pkexec with an available polkit agent.
+- **Authentication fails:** Ensure sudo or doas is installed and the desktop user is allowed to use it. Linux can also use pkexec with an available polkit agent. The doas GUI fallback uses xterm for password authentication.
+- **Windows preparation fails:** Rerun the installer with `--windows-tools`, check local temporary space, and use a Windows installer ISO containing the UEFI boot application and intact installation image.
 
 ## License
 

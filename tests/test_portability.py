@@ -189,6 +189,9 @@ int main(int argc, char **argv) {
 }
 ''')
         flags = shlex.split(run([pkg, '--cflags', '--libs', 'gtk+-3.0']).stdout)
+        if sys.platform == 'darwin':
+            libdir = run([pkg, '--variable=libdir', 'gtk+-3.0']).stdout.strip()
+            flags.append(f'-Wl,-rpath,{libdir}')
         binary = self.base / 'harness'
         result = run(['cc', '-I', str(ROOT), str(harness), '-o', str(binary)] + flags + ['-pthread'])
         self.assertEqual(result.returncode, 0, result.stderr)

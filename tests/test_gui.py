@@ -3,6 +3,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -24,6 +25,9 @@ class GuiTests(unittest.TestCase):
             raw = base / 'second.img'
             raw.write_bytes(b'reselected image')
             flags = shlex.split(subprocess.check_output([pkg, '--cflags', '--libs', 'gtk+-3.0'], text=True))
+            if sys.platform == 'darwin':
+                libdir = subprocess.check_output([pkg, '--variable=libdir', 'gtk+-3.0'], text=True).strip()
+                flags.append(f'-Wl,-rpath,{libdir}')
             built = subprocess.run(['cc', '-O2', str(ROOT / 'tests/gui_harness.c'), '-pthread',
                                     '-o', str(harness), *flags], capture_output=True, text=True, timeout=60)
             self.assertEqual(built.returncode, 0, built.stderr)
@@ -32,6 +36,8 @@ class GuiTests(unittest.TestCase):
             if completed.returncode == 77:
                 self.skipTest('No graphical display (run under xvfb-run or a desktop session)')
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            theme = subprocess.run([str(harness), 'theme'], capture_output=True, text=True, timeout=15)
+            self.assertEqual(theme.returncode, 0, theme.stdout + theme.stderr)
             accepted = subprocess.run([str(harness), 'accept'], capture_output=True, text=True, timeout=15)
             self.assertEqual(accepted.returncode, 0, accepted.stderr)
             self.assertEqual(accepted.stdout, 'test-password\n')
