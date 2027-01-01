@@ -1,17 +1,29 @@
 /*
- * UnixImage compilation definitions below you nitwit
- * compile with GTK3: cc -o uniximage uniximage.c $(pkg-config --cflags --libs gtk+-3.0) -lpthread
- * compile CLI mode: cc -o uniximage uniximage.c -DCLI_MODE -lpthread
- * heads up: this is mildly ai assisted, NOT vibe coded. Dont worry about ai slop
+ * UnixImage
+ * GTK3: cc -O2 -o uniximage uniximage.c $(pkg-config --cflags --libs gtk+-3.0) -pthread
+ * CLI:  cc -O2 -o uniximage uniximage.c -DCLI_MODE -pthread
  */
 
 #define _GNU_SOURCE
 #define _LARGEFILE64_SOURCE
 #define _FILE_OFFSET_BITS 64
-// holy fucking boiler plate (ik)
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#elif defined(__NetBSD__)
+#define _NETBSD_SOURCE 1
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+#define _BSD_SOURCE 1
+#elif defined(__sun)
+#define __EXTENSIONS__ 1
+#elif defined(_AIX)
+#define _ALL_SOURCE 1
+#elif defined(__hpux)
+#define _HPUX_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -32,6 +44,8 @@
 #include <limits.h>
 #include <glob.h>
 #include <locale.h>
+#include <spawn.h>
+#include <poll.h>
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -47,6 +61,10 @@
 #define UI_UNUSED __attribute__((unused))
 #else
 #define UI_UNUSED
+#endif
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
 #endif
 
 #ifndef CLI_MODE
@@ -66,9 +84,15 @@
 #include <sys/mount.h>
 #endif
 
-#if defined(__FreeBSD__) || defined(__DragonFly__)
+#if defined(__FreeBSD__)
 #include <sys/sysctl.h>
 #include <sys/disk.h>
+#include <sys/mount.h>
+#endif
+
+#if defined(__DragonFly__)
+#include <sys/sysctl.h>
+#include <sys/diskslice.h>
 #include <sys/mount.h>
 #endif
 
@@ -77,16 +101,19 @@
 #include <sys/disklabel.h>
 #include <sys/dkio.h>
 #include <sys/mount.h>
+#include <sys/swap.h>
 #endif
 
 #if defined(__NetBSD__)
 #include <sys/sysctl.h>
+#include <sys/disk.h>
 #include <sys/disklabel.h>
 #include <sys/dkio.h>
 #include <sys/mount.h>
 #include <sys/statvfs.h>
+#include <sys/swap.h>
 #endif
-// these below MIGHT work, take it with a grain of salt.
+/* Experimental discovery-only platforms. */
 #ifdef __sun
 #include <sys/dkio.h>
 #include <sys/vtoc.h>
@@ -101,16 +128,18 @@
 #include <sys/diskio.h>
 #endif
 
-#define VERSION "2.4.2-mountfix"
+#ifndef VERSION
+#define VERSION "2.5.0"
+#endif
 #define PROGRAM_NAME "UnixImage"
 #define MAX_DEVICES 64
 #define MAX_PATH_LEN 4096
 #define DEFAULT_BLOCK_SIZE (8 * 1024 * 1024)
 #define MIN_BLOCK_SIZE (512)
 #define MAX_BLOCK_SIZE (64 * 1024 * 1024)
-#define HASH_BLOCK_SIZE (1024 * 1024)
 #define COPY_BLOCK_SIZE (4 * 1024 * 1024)
 #define STATUS_UPDATE_NS 200000000L
+#define STATUS_CANCEL_OFFSET 4096
 /* Never open a predictable global temporary file as root. */
 
 typedef enum {
@@ -182,6 +211,9 @@ typedef struct {
     char bus[64];
     uint64_t size;
     uint32_t sector_size;
+    uint64_t node_inode;
+    uint64_t node_rdev;
+    uint64_t disk_sequence;
     int removable;
     int readonly;
     int mounted;
@@ -195,6 +227,7 @@ typedef struct {
     image_type_t type;
     int compressed;
     int is_windows;
+    struct stat source_stat;
 } image_info_t;
 
 typedef enum {
@@ -225,15 +258,7 @@ typedef struct {
     int sync_writes;
     size_t block_size;
     partition_scheme_t partition_scheme;
-    int make_bootable;
     write_mode_t mode;
-    char win_iso_path[MAX_PATH_LEN];
-    char win_usb_device[MAX_PATH_LEN];
-    char win_efi_mount[MAX_PATH_LEN];
-    char win_ntfs_mount[MAX_PATH_LEN];
-    char win_loop_dev[MAX_PATH_LEN];
-    uint64_t files_copied;
-    uint64_t files_total;
 } write_context_t;
 
 #ifndef CLI_MODE
@@ -248,9 +273,11 @@ typedef struct {
     partition_scheme_t partition_scheme;
     size_t block_size;
     int result;
-    int started;
     int status_seen;
-    time_t start_time;
+    int status_descriptor;
+    int cancel_requested;
+    char target_identity[128];
+    char image_identity[192];
     guint poll_id;
 } privileged_write_job_t;
 
@@ -276,6 +303,7 @@ typedef struct {
     GtkWidget *browse_button;
     GtkWidget *refresh_button;
     int devices_probing;
+    int device_scan_failed;
     GtkWidget *image_entry;
     GtkWidget *device_list;
     GtkWidget *progress_bar;
@@ -294,6 +322,11 @@ typedef struct {
     uint64_t image_probe_generation;
     uint64_t device_probe_generation;
     int image_probing;
+    int chooser_open;
+    int setting_image_entry;
+    GCancellable *image_cancellable;
+    char image_error[512];
+    privileged_write_job_t *privileged_job;
 #endif
 } app_t;
 
@@ -302,6 +335,7 @@ static char app_exe_path[MAX_PATH_LEN];
 static char status_file_path[MAX_PATH_LEN];
 static int status_fd = -1;
 static int cli_force_windows = 0, cli_force_raw = 0;
+static const char *cli_expected_target = NULL, *cli_expected_image = NULL;
 static volatile sig_atomic_t signal_received = 0;
 
 void log_message(const char *level, const char *fmt, ...) {
@@ -342,7 +376,7 @@ void log_message(const char *level, const char *fmt, ...) {
  * clobber attacks during progress reporting. */
 static int open_status_channel(const char *path) {
     if (!path || path[0] != '/' || !O_NOFOLLOW) { errno = ENOTSUP; return -1; }
-    int flags = O_WRONLY | O_CLOEXEC | O_NONBLOCK;
+    int flags = O_RDWR | O_CLOEXEC | O_NONBLOCK;
 #ifdef O_NOFOLLOW
     flags |= O_NOFOLLOW;
 #endif
@@ -381,7 +415,8 @@ static void write_status_snapshot(const write_context_t *ctx) {
     struct flock lock = {0};
     lock.l_type = F_WRLCK;
     lock.l_whence = SEEK_SET;
-    if (fcntl(status_fd, F_SETLKW, &lock) != 0) return;
+    lock.l_len = STATUS_CANCEL_OFFSET;
+    if (fcntl(status_fd, F_SETLK, &lock) != 0) return;
     if (lseek(status_fd, 0, SEEK_SET) < 0 || ftruncate(status_fd, 0) != 0) {
         lock.l_type = F_UNLCK; (void)fcntl(status_fd, F_SETLK, &lock); return;
     }
@@ -542,7 +577,7 @@ void get_os_version(char *buf, size_t len) {
 }
 
 const char *format_size(uint64_t size, char *buf, size_t len) {
-    const char *units[] = {"B", "KB", "MB", "GB", "TB", "PB", "EB"};
+    const char *units[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"};
     int unit = 0;
     double dsize = (double)size;
     
@@ -582,22 +617,20 @@ const char *format_speed(double bytes_per_sec, char *buf, size_t len) {
     if (bytes_per_sec < 1024.0) {
         snprintf(buf, len, "%.0f B/s", bytes_per_sec);
     } else if (bytes_per_sec < 1024.0 * 1024.0) {
-        snprintf(buf, len, "%.2f KB/s", bytes_per_sec / 1024.0);
+        snprintf(buf, len, "%.2f KiB/s", bytes_per_sec / 1024.0);
     } else if (bytes_per_sec < 1024.0 * 1024.0 * 1024.0) {
-        snprintf(buf, len, "%.2f MB/s", bytes_per_sec / (1024.0 * 1024.0));
+        snprintf(buf, len, "%.2f MiB/s", bytes_per_sec / (1024.0 * 1024.0));
     } else {
-        snprintf(buf, len, "%.2f GB/s", bytes_per_sec / (1024.0 * 1024.0 * 1024.0));
+        snprintf(buf, len, "%.2f GiB/s", bytes_per_sec / (1024.0 * 1024.0 * 1024.0));
     }
     return buf;
 }
 
-image_type_t detect_image_type(const char *path) {
+static image_type_t detect_image_type(int fd, const char *path) {
     unsigned char magic[72] = {0};
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return IMG_UNKNOWN;
-    ssize_t n = read(fd, magic, sizeof(magic));
-    close(fd);
-    if (n < 0) return IMG_UNKNOWN;
+    ssize_t n;
+    do { n = pread(fd, magic, sizeof(magic), 0); } while (n < 0 && errno == EINTR);
+    if (n <= 0) return IMG_UNKNOWN;
     if (n >= 8) {
         if (magic[0] == 0x1F && magic[1] == 0x8B) return IMG_GZ;
         if (!memcmp(magic, "\xfd" "7zXZ\0", 6)) return IMG_XZ;
@@ -674,82 +707,13 @@ int is_compressed_image(image_type_t type) {
 
 static const char *decompressor_tool_for_type(image_type_t type) {
     switch (type) {
-        case IMG_XZ:
-            if (access("/usr/bin/xz", X_OK) == 0 || access("/bin/xz", X_OK) == 0) return "xz";
-            return "xzcat";
-        case IMG_GZ:
-            if (access("/usr/bin/gzip", X_OK) == 0 || access("/bin/gzip", X_OK) == 0) return "gzip";
-            return "zcat";
-        case IMG_BZ2:
-            if (access("/usr/bin/bzip2", X_OK) == 0 || access("/bin/bzip2", X_OK) == 0) return "bzip2";
-            return "bzcat";
+        case IMG_XZ: return "xz";
+        case IMG_GZ: return "gzip";
+        case IMG_BZ2: return "bzip2";
         case IMG_ZSTD: return "zstd";
         case IMG_LZ4: return "lz4";
-        case IMG_ZIP: return "unzip";
         default: return NULL;
     }
-}
-
-static int trusted_command(const char *name, char *result, size_t len);
-static void exec_trusted_path(const char *path, const char *const argv[]);
-static int start_decompressor(image_type_t type, const char *path, pid_t *pid_out) {
-    int pipefd[2];
-    int infile = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (infile < 0) return -1;
-    struct stat st;
-    if (fstat(infile, &st) != 0 || !S_ISREG(st.st_mode)) {
-        close(infile); errno = EINVAL; return -1;
-    }
-    if (pipe(pipefd) != 0) { close(infile); return -1; }
-    const char *tool = decompressor_tool_for_type(type);
-    char cmd_path[PATH_MAX];
-    if (!tool || trusted_command(tool, cmd_path, sizeof(cmd_path)) != 0) {
-        close(infile); close(pipefd[0]); close(pipefd[1]); errno = ENOENT; return -1;
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(infile); close(pipefd[0]); close(pipefd[1]); return -1;
-    }
-    if (pid == 0) {
-        close(pipefd[0]);
-        if (dup2(infile, STDIN_FILENO) < 0 ||
-            dup2(pipefd[1], STDOUT_FILENO) < 0) _exit(126);
-        close(infile);
-        close(pipefd[1]);
-        if (!strcmp(tool, "xzcat") || !strcmp(tool, "zcat") || !strcmp(tool, "bzcat")) {
-            const char *args[] = {tool, NULL};
-            exec_trusted_path(cmd_path, args);
-        } else {
-            const char *args[] = {tool, "-dc", NULL};
-            exec_trusted_path(cmd_path, args);
-        }
-    }
-    close(infile);
-    close(pipefd[1]);
-    *pid_out = pid;
-    return pipefd[0];
-}
-
-static int program_exists_portable(const char *program) {
-    if (!program || !*program) return 0;
-    if (strchr(program, '/')) return access(program, X_OK) == 0;
-
-    const char *path_env = getenv("PATH");
-    if (!path_env || !*path_env)
-        path_env = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-
-    char *copy = strdup(path_env);
-    if (!copy) return 0;
-    int found = 0;
-    char *save = NULL;
-    for (char *dir = strtok_r(copy, ":", &save); dir; dir = strtok_r(NULL, ":", &save)) {
-        char candidate[MAX_PATH_LEN];
-        if (snprintf(candidate, sizeof(candidate), "%s/%s", *dir ? dir : ".", program) >= (int)sizeof(candidate))
-            continue;
-        if (access(candidate, X_OK) == 0) { found = 1; break; }
-    }
-    free(copy);
-    return found;
 }
 
 /* Resolve at startup: /proc/self/exe is not available on most Unix systems. */
@@ -783,43 +747,127 @@ static void remember_executable_path(const char *arg0) {
  * paths whose parent directories are owned by root and not writable by others.
  * Never trust a sudo caller's PATH for root-owned disk operations. */
 static const char *const command_dirs[] = {
-    "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/usr/local/sbin", "/usr/local/bin", NULL
+    "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/usr/local/sbin", "/usr/local/bin",
+    "/usr/pkg/sbin", "/usr/pkg/bin", "/opt/local/sbin", "/opt/local/bin", NULL
 };
+static int root_owned_executable(const char *path) {
+    char resolved[PATH_MAX];
+    struct stat st;
+    if (!realpath(path, resolved) || stat(resolved, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH)) || access(resolved, X_OK) != 0)
+        return 0;
+    /* Reject writable ancestors too, including targets of directory symlinks. */
+    for (char *end = strrchr(resolved, '/'); end && end != resolved; end = strrchr(resolved, '/')) {
+        *end = '\0';
+        if (stat(resolved, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+            (st.st_mode & (S_IWGRP | S_IWOTH))) return 0;
+    }
+    return 1;
+}
+
 static int trusted_command(const char *name, char *result, size_t len) {
     if (!name || !*name || strchr(name, '/')) return -1;
     for (int i = 0; command_dirs[i]; ++i) {
         const char *dir = command_dirs[i];
         struct stat st;
+        char candidate[PATH_MAX], resolved[PATH_MAX];
         if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
             (st.st_mode & (S_IWGRP | S_IWOTH))) continue;
-        if (snprintf(result, len, "%s/%s", dir, name) >= (int)len) continue;
-        if (stat(result, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 &&
-            !(st.st_mode & (S_IWGRP | S_IWOTH)) && access(result, X_OK) == 0) return 0;
+        if (snprintf(candidate, sizeof(candidate), "%s/%s", dir, name) >= (int)sizeof(candidate)) continue;
+        if (realpath(candidate, resolved) && strlen(resolved) < len && root_owned_executable(resolved)) {
+            snprintf(result, len, "%s", resolved);
+            return 0;
+        }
     }
     return -1;
 }
 
-static void exec_trusted_path(const char *path, const char *const argv[]) {
-    /* The child after fork may only call async-signal-safe APIs. */
-    char *const env[] = {
-        "PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin",
-        "HOME=/", "LANG=C", "LC_ALL=C", NULL
-    };
-    execve(path, (char * const *)argv, env);
-    _exit(127);
+static char *const trusted_env[] = {
+    "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME=/", "LANG=C", "LC_ALL=C", NULL
+};
+
+static int make_pipe(int fds[2]) {
+    if (pipe(fds) != 0) return -1;
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC) == 0) return 0;
+    int saved = errno;
+    close(fds[0]);
+    close(fds[1]);
+    errno = saved;
+    return -1;
+}
+
+/* posix_spawn avoids running library code in a forked, multithreaded GTK process. */
+static int spawn_redirected(const char *path, const char *const argv[], char *const env[],
+                            int input, int output, int error, pid_t *pid) {
+    posix_spawn_file_actions_t actions;
+    int rc = posix_spawn_file_actions_init(&actions);
+    if (rc) { errno = rc; return -1; }
+    const int fds[] = {input, output, error};
+    for (int i = 0; i < 3 && !rc; i++) {
+        if (fds[i] >= 0) rc = posix_spawn_file_actions_adddup2(&actions, fds[i], i);
+    }
+    if (!rc) rc = posix_spawn(pid, path, &actions, NULL, (char *const *)argv, env);
+    posix_spawn_file_actions_destroy(&actions);
+    if (rc) { errno = rc; return -1; }
+    return 0;
+}
+
+/* Capture complete, bounded command output. Only trailing line endings are
+ * removed; diskutil and geom use multiple lines to describe each disk. */
+static int run_cmdv_capture(const char *const argv[], char *out, size_t out_len) {
+    if (!out || out_len == 0) { errno = EINVAL; return -1; }
+    out[0] = '\0';
+    char cmd_path[PATH_MAX];
+    if (trusted_command(argv[0], cmd_path, sizeof(cmd_path)) != 0) {
+        errno = ENOENT;
+        return -1;
+    }
+    int pipefd[2];
+    if (make_pipe(pipefd) != 0) return -1;
+    pid_t pid;
+    if (spawn_redirected(cmd_path, argv, trusted_env, -1, pipefd[1], -1, &pid) != 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    close(pipefd[1]);
+
+    size_t used = 0;
+    int failure = 0;
+    char chunk[4096];
+    for (;;) {
+        ssize_t n = read(pipefd[0], chunk, sizeof(chunk));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { failure = errno; break; }
+        if (n == 0) break;
+        size_t space = out_len - 1 - used;
+        size_t copy = (size_t)n < space ? (size_t)n : space;
+        memcpy(out + used, chunk, copy);
+        used += copy;
+        if (copy != (size_t)n) failure = EOVERFLOW;
+    }
+    close(pipefd[0]);
+    while (used > 0 && (out[used - 1] == '\n' || out[used - 1] == '\r')) --used;
+    out[used] = '\0';
+
+    int status;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        return -1;
+    }
+    if (failure) { errno = failure; return -1; }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) { errno = EIO; return -1; }
+    return 0;
 }
 
 static int UI_UNUSED run_program_quiet(const char *const argv[]) {
     if (!argv || !argv[0]) { errno = EINVAL; return -1; }
     char cmd_path[PATH_MAX];
     if (trusted_command(argv[0], cmd_path, sizeof(cmd_path)) != 0) return -1;
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        int nullfd = open("/dev/null", O_WRONLY);
-        if (nullfd >= 0) { dup2(nullfd, STDERR_FILENO); if (nullfd > STDERR_FILENO) close(nullfd); }
-        exec_trusted_path(cmd_path, argv);
-    }
+    pid_t pid;
+    if (spawn_redirected(cmd_path, argv, trusted_env, -1, -1, -1, &pid) != 0) return -1;
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) { if (errno == EINTR) continue; return -1; }
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -830,6 +878,14 @@ static int valid_target_device_path(const char *path) {
     if (!path || stat(path, &st) != 0) return 0;
     /* BSD raw disks are character devices; Linux/macOS commonly expose block devices too. */
     return S_ISBLK(st.st_mode) || S_ISCHR(st.st_mode);
+}
+
+static int UI_UNUSED is_child_partition_path(const char *device, const char *candidate) {
+    size_t n = strlen(device);
+    if (!n || strncmp(device, candidate, n) != 0) return 0;
+    const char *suffix = candidate + n;
+    if (*suffix == 'p' || *suffix == 's') return isdigit((unsigned char)suffix[1]) != 0;
+    return isdigit((unsigned char)suffix[0]) && !isdigit((unsigned char)device[n - 1]);
 }
 
 static double monotonic_elapsed(const struct timespec *start, const struct timespec *end) {
@@ -872,22 +928,88 @@ static int wait_for_reader(pid_t pid, const char *what) {
     return 0;
 }
 
-static int open_image_reader(const char *path, image_type_t type, pid_t *pid_out, const char **mode_out) {
+static int start_decompressor(image_type_t type, int image_fd, pid_t *pid_out,
+                              const char **mode_out) {
+    const char *tool = decompressor_tool_for_type(type);
+    if (!tool) { errno = ENOTSUP; return -1; }
+    char command[PATH_MAX], sudo_path[PATH_MAX], uid_arg[32];
+    const char *args[9] = {tool, "-dc", NULL};
+    if (trusted_command(tool, command, sizeof(command)) != 0) {
+        /* Some BSD systems supply the corresponding *cat executable. */
+        const char *alias = type == IMG_XZ ? "xzcat" : type == IMG_GZ ? "zcat" :
+                            type == IMG_BZ2 ? "bzcat" : NULL;
+        if (alias && trusted_command(alias, command, sizeof(command)) == 0) {
+            args[0] = tool = alias;
+            args[1] = NULL;
+        } else {
+#if defined(__APPLE__)
+            /* Homebrew normally belongs to the logged-in administrator. Run its
+             * decompressor as that user, even though disk I/O needs root. */
+            const char *dirs[] = {"/opt/homebrew/bin", "/usr/local/bin", NULL};
+            int found = 0;
+            for (int i = 0; dirs[i]; ++i) {
+                snprintf(command, sizeof(command), "%s/%s", dirs[i], tool);
+                if (access(command, X_OK) == 0) { found = 1; break; }
+            }
+            if (!found) { errno = ENOENT; return -1; }
+            if (geteuid() == 0) {
+                const char *uid_text = getenv("SUDO_UID");
+                char *end = NULL;
+                errno = 0;
+                unsigned long uid = uid_text ? strtoul(uid_text, &end, 10) : 0;
+                if (!uid || errno || !end || *end || uid > UINT32_MAX ||
+                    trusted_command("sudo", sudo_path, sizeof(sudo_path)) != 0) {
+                    errno = EACCES;
+                    return -1;
+                }
+                snprintf(uid_arg, sizeof(uid_arg), "#%lu", uid);
+                const char *user_args[] = {"sudo", "-n", "-u", uid_arg, "--", command, "-dc", NULL};
+                memcpy(args, user_args, sizeof(user_args));
+            }
+#else
+            (void)sudo_path; (void)uid_arg;
+            errno = ENOENT;
+            return -1;
+#endif
+        }
+    }
+    int pipefd[2];
+    if (make_pipe(pipefd) != 0) return -1;
+    const char *executable = strcmp(args[0], "sudo") == 0 ? sudo_path : command;
+    if (spawn_redirected(executable, args, trusted_env, image_fd, pipefd[1], -1, pid_out) != 0) {
+        close(pipefd[0]); close(pipefd[1]);
+        return -1;
+    }
+    close(pipefd[1]);
+    /* A stalled decompressor must remain cancellable. */
+    int flags = fcntl(pipefd[0], F_GETFL);
+    if (flags < 0 || fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK) != 0) {
+        int saved = errno;
+        close(pipefd[0]);
+        kill(*pid_out, SIGTERM);
+        (void)wait_for_reader(*pid_out, tool);
+        *pid_out = -1;
+        errno = saved;
+        return -1;
+    }
+    *mode_out = tool;
+    return pipefd[0];
+}
+
+static int open_image_reader(int image_fd, image_type_t type, pid_t *pid_out, const char **mode_out) {
     *pid_out = -1;
     *mode_out = "raw file";
 
+    if (lseek(image_fd, 0, SEEK_SET) < 0) return -1;
     if (!is_compressed_image(type)) {
-        return open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        int fd = dup(image_fd);
+        if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+            int saved = errno;
+            close(fd); errno = saved; return -1;
+        }
+        return fd;
     }
-
-    const char *tool = decompressor_tool_for_type(type);
-    if (!tool) {
-        errno = ENOTSUP;
-        return -1;
-    }
-
-    *mode_out = tool;
-    return start_decompressor(type, path, pid_out);
+    return start_decompressor(type, image_fd, pid_out, mode_out);
 }
 
 static int close_image_reader(int fd, pid_t pid, const char *mode) {
@@ -897,63 +1019,145 @@ static int close_image_reader(int fd, pid_t pid, const char *mode) {
     return rc;
 }
 
-static int buffer_contains_ascii_ci(const unsigned char *haystack, size_t haystack_len,
-                                    const char *needle) {
-    size_t needle_len = strlen(needle);
-    if (!needle_len || haystack_len < needle_len) return 0;
-    unsigned char first = (unsigned char)tolower((unsigned char)needle[0]);
-    /* The first-byte filter avoids the original O(chunks * patterns * chars)
-     * scan across hundreds of MiB on mostly unrelated binary data. */
-    for (size_t i = 0; i + needle_len <= haystack_len; i++) {
-        if (tolower(haystack[i]) != first) continue;
-        size_t j = 1;
-        for (; j < needle_len; j++) {
-            if (tolower(haystack[i+j]) != (unsigned char)tolower((unsigned char)needle[j])) break;
+static void abort_image_reader(int fd, pid_t pid) {
+    if (fd >= 0) close(fd);
+    if (pid > 0) {
+        kill(pid, SIGTERM);
+        int status;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+}
+
+/* A GUI process can hold an exclusive lock on a byte beyond the progress
+ * data to request cancellation, even while the writer is running as root.
+ * The progress record and the cancellation lock occupy disjoint ranges. */
+static int write_cancelled(write_context_t *ctx) {
+    if (ctx->cancelled || signal_received) return 1;
+    if (status_fd >= 0) {
+        struct flock lock = {0};
+        lock.l_type = F_RDLCK;
+        lock.l_whence = SEEK_SET;
+        lock.l_start = STATUS_CANCEL_OFFSET;
+        lock.l_len = 1;
+        if (fcntl(status_fd, F_GETLK, &lock) == 0 && lock.l_type == F_WRLCK) {
+            ctx->cancelled = 1;
+            return 1;
         }
-        if (j == needle_len) return 1;
     }
     return 0;
 }
 
-int is_windows_image(const char *image_path) {
+static int buffer_contains_ascii_ci(const unsigned char *haystack, size_t haystack_len,
+                                    const char *needle) {
+    size_t needle_len = strlen(needle);
+    if (!needle_len || haystack_len < needle_len) return 0;
+    /* Windows file names in this heuristic are ASCII. Use libc's optimized
+     * byte search to skip unrelated data without locale lookups per byte. */
+    unsigned char first = (unsigned char)needle[0];
+    for (int upper = 0; upper < 2; upper++) {
+        unsigned char wanted = upper ? (unsigned char)(first - 'a' + 'A') : first;
+        const unsigned char *cursor = haystack;
+        const unsigned char *end = haystack + haystack_len - needle_len + 1;
+        while (cursor < end) {
+            const unsigned char *match = memchr(cursor, wanted, (size_t)(end - cursor));
+            if (!match) break;
+            size_t j = 1;
+            for (; j < needle_len; j++) {
+                unsigned char c = match[j];
+                if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+                if (c != (unsigned char)needle[j]) break;
+            }
+            if (j == needle_len) return 1;
+            cursor = match + 1;
+        }
+    }
+    return 0;
+}
+
+static int is_windows_image(int fd, int (*cancelled)(void *), void *cancel_data) {
     /* Heuristic only. Explicit Windows mode is available if an ISO is unusual. */
-    int fd = open(image_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return 0;
     const size_t chunk = 1u << 20;
     const size_t overlap = 64;
     const uint64_t limit = 64ULL << 20;
     unsigned char *buf = malloc(chunk + overlap);
-    if (!buf) { close(fd); return 0; }
+    if (!buf) return -1;
     size_t carry = 0;
     uint64_t done = 0;
     int boot_wim = 0, install_image = 0, boot_info = 0;
     while (done < limit) {
-        ssize_t n = read(fd, buf + carry, chunk);
-        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (cancelled && cancelled(cancel_data)) { free(buf); errno = ECANCELED; return -1; }
+        ssize_t n = pread(fd, buf + carry, chunk, (off_t)done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf); return -1;
+        }
         if (n == 0) break;
         size_t len = carry + (size_t)n;
         if (!boot_wim) boot_wim = buffer_contains_ascii_ci(buf, len, "boot.wim");
         if (!install_image) install_image = buffer_contains_ascii_ci(buf, len, "install.wim") ||
                                              buffer_contains_ascii_ci(buf, len, "install.esd");
         if (!boot_info) boot_info = buffer_contains_ascii_ci(buf, len, "bootmgr") ||
-                                   buffer_contains_ascii_ci(buf, len, "bootx64.efi");
+                                   buffer_contains_ascii_ci(buf, len, "bootx64.efi") ||
+                                   buffer_contains_ascii_ci(buf, len, "bootaa64.efi") ||
+                                   buffer_contains_ascii_ci(buf, len, "bootia32.efi");
         if (boot_wim && install_image && boot_info) break;
         done += (uint64_t)n;
         carry = len < overlap ? len : overlap;
         memmove(buf, buf + len - carry, carry);
     }
     free(buf);
-    close(fd);
     return boot_wim && install_image ? (boot_info ? 3 : 2) : 0;
+}
+
+/* Inspect the same regular file descriptor for size, format and ISO metadata.
+ * In the GUI this entire function runs outside the GTK main thread. */
+static int inspect_image(const char *path, int windows_hint, image_info_t *image,
+                         int (*cancelled)(void *), void *cancel_data,
+                         char *error, size_t error_len) {
+    memset(image, 0, sizeof(*image));
+    int fd = -1, result = -1;
+    if (!path || !*path || strlen(path) >= sizeof(image->path)) {
+        snprintf(error, error_len, "Choose a valid image path");
+        return -1;
+    }
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0 || fstat(fd, &image->source_stat) != 0 ||
+        !S_ISREG(image->source_stat.st_mode) || image->source_stat.st_size <= 0) {
+        snprintf(error, error_len, "Cannot read image: choose a nonempty regular file");
+        goto done;
+    }
+    image->size = (uint64_t)image->source_stat.st_size;
+    image->type = detect_image_type(fd, path);
+    image->compressed = is_compressed_image(image->type);
+    snprintf(image->path, sizeof(image->path), "%s", path);
+    const char *base = strrchr(path, '/');
+    snprintf(image->name, sizeof(image->name), "%s", base ? base + 1 : path);
+    if (!writable_image_type(image->type)) {
+        snprintf(error, error_len, "%s cannot be written directly; use a raw image or ISO",
+                 get_image_type_name(image->type));
+        goto done;
+    }
+    if (windows_hint > 0 && image->type != IMG_ISO) {
+        snprintf(error, error_len, "Windows installer mode requires an ISO image");
+        goto done;
+    }
+    if (image->type == IMG_ISO) {
+        image->is_windows = windows_hint >= 0 ? windows_hint :
+                            is_windows_image(fd, cancelled, cancel_data);
+        if (image->is_windows < 0) {
+            snprintf(error, error_len, "Cannot inspect ISO: %s", strerror(errno));
+            goto done;
+        }
+    }
+    error[0] = '\0';
+    result = 0;
+done:
+    if (fd >= 0) close(fd);
+    return result;
 }
 
 
 
-
-
-#if defined(__linux__)
-static uint64_t get_device_size(const char *path);
-static int UI_UNUSED unmount_device(const char *device);
 
 static void set_write_status(write_context_t *ctx, write_state_t state, double progress,
                              const char *fmt, ...) {
@@ -968,8 +1172,27 @@ static void set_write_status(write_context_t *ctx, write_state_t state, double p
     write_status_snapshot(ctx);
 }
 
+static void set_write_error(write_context_t *ctx, int error, const char *operation) {
+    pthread_mutex_lock(&app.mutex);
+    ctx->state = STATE_ERROR;
+    ctx->error_code = error;
+    snprintf(ctx->message, sizeof(ctx->message), "%s: %s", operation, strerror(error));
+    pthread_mutex_unlock(&app.mutex);
+    write_status_snapshot(ctx);
+}
+
+#if defined(__linux__)
+static uint64_t get_device_size(const char *path);
+static int UI_UNUSED unmount_device(const char *device);
+static int write_chunk_full(int fd, const unsigned char *buffer, size_t length,
+                            size_t io_limit, write_context_t *ctx);
+static int flush_disk(int fd);
+static void start_transfer_progress(write_context_t *ctx, write_state_t state);
+static void report_transfer_progress(write_context_t *ctx, uint64_t done, int verifying, int force);
+
 static int check_tool(const char *tool) {
-    return program_exists_portable(tool);
+    char path[PATH_MAX];
+    return trusted_command(tool, path, sizeof(path)) == 0;
 }
 
 static int check_required_tools(void) {
@@ -1007,14 +1230,10 @@ static int run_cmdv(const char *const argv[]) {
         log_message("ERROR", "Untrusted or missing command: %s", argv[0]);
         return -1;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        log_message("ERROR", "fork failed: %s", strerror(errno));
+    pid_t pid;
+    if (spawn_redirected(cmd_path, argv, trusted_env, -1, -1, -1, &pid) != 0) {
+        log_message("ERROR", "Cannot launch %s: %s", argv[0], strerror(errno));
         return -1;
-    }
-
-    if (pid == 0) {
-        exec_trusted_path(cmd_path, argv);
     }
 
     int status = 0;
@@ -1030,68 +1249,6 @@ static int run_cmdv(const char *const argv[]) {
         return -1;
     }
 
-    return 0;
-}
-
-static int run_cmdv_capture(const char *const argv[], char *out, size_t out_len) {
-    if (out_len == 0) return -1;
-    out[0] = '\0';
-
-    int pipefd[2];
-    if (pipe(pipefd) != 0) {
-        log_message("ERROR", "pipe failed: %s", strerror(errno));
-        return -1;
-    }
-
-    char cmd_path[PATH_MAX];
-    if (trusted_command(argv[0], cmd_path, sizeof(cmd_path)) != 0) {
-        close(pipefd[0]); close(pipefd[1]); return -1;
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        log_message("ERROR", "fork failed: %s", strerror(errno));
-        return -1;
-    }
-
-    if (pid == 0) {
-        close(pipefd[0]);
-        dup2(pipefd[1], STDOUT_FILENO);
-        close(pipefd[1]);
-        exec_trusted_path(cmd_path, argv);
-    }
-
-    close(pipefd[1]);
-
-    size_t used = 0;
-    for (;;) {
-        ssize_t n = read(pipefd[0], out + used, out_len - used - 1);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (n == 0) break;
-        used += (size_t)n;
-        if (used >= out_len - 1) {
-            char discard[512];
-            while (read(pipefd[0], discard, sizeof(discard)) > 0) {}
-            break;
-        }
-    }
-    out[used] = '\0';
-
-    close(pipefd[0]);
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno == EINTR) continue;
-        return -1;
-    }
-
-    out[strcspn(out, "\r\n")] = '\0';
-
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return -1;
     return 0;
 }
 
@@ -1126,15 +1283,6 @@ static void partition_path_linux(const char *device, int partno, char *out, size
     int suffix = snprintf(out + len, out_len - len, "%s%d", needs_p ? "p" : "", partno);
     if (suffix < 0 || (size_t)suffix >= out_len - len) out[0] = '\0';
 }
-
-static int is_child_partition_path(const char *device, const char *candidate) {
-    size_t n = strlen(device);
-    if (strncmp(device, candidate, n) != 0) return 0;
-    char c = candidate[n];
-    return c == 'p' || c == 's' ||
-           (isdigit((unsigned char)c) && n > 0 && !isdigit((unsigned char)device[n-1]));
-}
-
 
 static int mount_source_matches_device_linux(const char *device, const char *source) {
     if (!source || !*source) return 0;
@@ -1402,18 +1550,22 @@ static int unmount_device_linux_deep(const char *device) {
 }
 
 static int reread_partition_table_linux(const char *device) {
+    int fd = open(device, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        int result = ioctl(fd, BLKRRPART);
+        close(fd);
+        if (result == 0) return 0;
+    }
     const char *partprobe[] = {"partprobe", device, NULL};
     const char *blockdev[] = {"blockdev", "--rereadpt", device, NULL};
-    const char *udevadm[] = {"udevadm", "settle", NULL};
-
-    if (check_tool("partprobe")) run_cmdv(partprobe);
-    if (check_tool("blockdev")) run_cmdv(blockdev);
-    if (check_tool("udevadm")) run_cmdv(udevadm);
-    return 0;
+    if (check_tool("partprobe") && run_cmdv(partprobe) == 0) return 0;
+    if (check_tool("blockdev") && run_cmdv(blockdev) == 0) return 0;
+    return -1;
 }
 
 static int wait_for_partition_linux(const char *partition) {
     for (int i = 0; i < 50; i++) {
+        if (write_cancelled(&app.ctx)) return -1;
         if (access(partition, F_OK) == 0) return 0;
         usleep(100000);
     }
@@ -1423,40 +1575,29 @@ static int wait_for_partition_linux(const char *partition) {
 
 static int wipe_device_linux(const char *device) {
     log_message("INFO", "Wiping device signatures: %s", device);
-
-    if (check_tool("wipefs")) {
-        const char *wipefs[] = {"wipefs", "-a", device, NULL};
-        run_cmdv(wipefs);
-    }
-
-    int fd = open(device, O_WRONLY | O_CLOEXEC);
+    int fd = open(device, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_EXCL);
     if (fd < 0) {
         log_message("ERROR", "Cannot open device for wiping: %s", strerror(errno));
         return -1;
     }
 
-    unsigned char zeros[1024 * 1024];
-    memset(zeros, 0, sizeof(zeros));
-
-    if (lseek(fd, 0, SEEK_SET) < 0 || write(fd, zeros, sizeof(zeros)) != (ssize_t)sizeof(zeros)) {
-        log_message("ERROR", "Failed to wipe start of device: %s", strerror(errno));
-        close(fd);
-        return -1;
-    }
-
-    uint64_t dev_size = get_device_size(device);
-    if (dev_size > sizeof(zeros)) {
-        off_t off = (off_t)(dev_size - sizeof(zeros));
-        if (lseek(fd, off, SEEK_SET) >= 0) {
-            if (write(fd, zeros, sizeof(zeros)) != (ssize_t)sizeof(zeros)) {
-                close(fd); return -1;
-            }
-        }
-    }
-
-    if (fsync(fd) != 0) log_message("WARNING", "Device flush after wipe failed: %s", strerror(errno));
-    close(fd);
-    return 0;
+    const size_t wipe_size = 1024 * 1024;
+    unsigned char *zeros = calloc(1, wipe_size);
+    uint64_t size = 0;
+    struct stat st;
+    int rc = -1;
+    if (zeros && fstat(fd, &st) == 0 && S_ISBLK(st.st_mode) &&
+        (uint64_t)st.st_ino == app.selected_device->node_inode &&
+        (uint64_t)st.st_rdev == app.selected_device->node_rdev &&
+        ioctl(fd, BLKGETSIZE64, &size) == 0 && size == app.selected_device->size &&
+        size >= 2 * wipe_size &&
+        write_chunk_full(fd, zeros, wipe_size, wipe_size, &app.ctx) == 0 &&
+        lseek(fd, (off_t)(size - wipe_size), SEEK_SET) >= 0 &&
+        write_chunk_full(fd, zeros, wipe_size, wipe_size, &app.ctx) == 0 &&
+        flush_disk(fd) == 0) rc = 0;
+    free(zeros);
+    if (close(fd) != 0) rc = -1;
+    return rc;
 }
 
 static int create_windows_fat32_partition(const char *device, partition_scheme_t scheme,
@@ -1472,8 +1613,7 @@ static int create_windows_fat32_partition(const char *device, partition_scheme_t
 
         if (run_cmdv(mklabel) != 0) return -1;
         if (run_cmdv(mkpart) != 0) return -1;
-        run_cmdv(esp);
-        run_cmdv(boot);
+        if (run_cmdv(esp) != 0 || run_cmdv(boot) != 0) return -1;
     } else {
         const char *mklabel[] = {"parted", "-s", device, "mklabel", "msdos", NULL};
         const char *mkpart[] = {"parted", "-s", device, "mkpart", "primary", "fat32", "1MiB", "100%", NULL};
@@ -1482,8 +1622,7 @@ static int create_windows_fat32_partition(const char *device, partition_scheme_t
 
         if (run_cmdv(mklabel) != 0) return -1;
         if (run_cmdv(mkpart) != 0) return -1;
-        run_cmdv(boot);
-        run_cmdv(lba);
+        if (run_cmdv(boot) != 0 || run_cmdv(lba) != 0) return -1;
     }
 
     reread_partition_table_linux(device);
@@ -1563,195 +1702,109 @@ static int mount_partition_linux_rw(const char *partition, const char *mount_poi
     return run_cmdv(argv);
 }
 
-/* Compatibility wrapper for older code paths. */
-static int UI_UNUSED mount_partition_linux(const char *partition, const char *mount_point) {
-    return mount_partition_linux_rw(partition, mount_point, 0);
+static char *join_path(const char *dir, const char *name) {
+    size_t dir_len = strlen(dir), name_len = strlen(name);
+    if (dir_len > MAX_PATH_LEN - 2 || name_len > MAX_PATH_LEN - 2 - dir_len) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+    size_t length = dir_len + name_len + 2;
+    char *path = malloc(length);
+    if (path) {
+        memcpy(path, dir, dir_len);
+        path[dir_len] = '/';
+        memcpy(path + dir_len + 1, name, name_len + 1);
+    }
+    return path;
 }
 
-static uint64_t count_bytes_in_dir_excluding(const char *dir, const char *skip_path) {
-    uint64_t total = 0;
+static int count_bytes_in_dir_excluding(const char *dir, const char *skip_path,
+                                        uint64_t *total, write_context_t *ctx) {
     DIR *d = opendir(dir);
-    if (!d) return 0;
-
-    struct dirent *entry;
-    while ((entry = readdir(d)) != NULL) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
-
-        char path[MAX_PATH_LEN];
-        snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name);
-
-        if (skip_path && strcmp(path, skip_path) == 0) continue;
-
-        struct stat st;
-        if (lstat(path, &st) != 0) continue;
-
-        if (S_ISDIR(st.st_mode)) {
-            total += count_bytes_in_dir_excluding(path, skip_path);
-        } else if (S_ISREG(st.st_mode)) {
-            total += (uint64_t)st.st_size;
-        }
-    }
-
-    closedir(d);
-    return total;
-}
-
-static int copy_file_stream(const char *src, const char *dst, write_context_t *ctx) {
-    int in = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (in < 0) {
-        log_message("ERROR", "Cannot open source file %s: %s", src, strerror(errno));
-        return -1;
-    }
-
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (out < 0) {
-        log_message("ERROR", "Cannot create destination file %s: %s", dst, strerror(errno));
-        close(in);
-        return -1;
-    }
-
-    unsigned char *buf = malloc(COPY_BLOCK_SIZE);
-    if (!buf) {
-        close(in);
-        close(out);
-        return -1;
-    }
-
+    if (!d) return -1;
     int rc = 0;
     for (;;) {
-        if (ctx->cancelled || signal_received) {
-            rc = -2;
-            break;
+        if (write_cancelled(ctx)) { errno = ECANCELED; rc = -1; break; }
+        errno = 0;
+        struct dirent *entry = readdir(d);
+        if (!entry) { if (errno) rc = -1; break; }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        char *path = join_path(dir, entry->d_name);
+        if (!path) { rc = -1; break; }
+        if (skip_path && !strcmp(path, skip_path)) { free(path); continue; }
+        struct stat st;
+        if (lstat(path, &st) != 0) rc = -1;
+        else if (S_ISDIR(st.st_mode)) rc = count_bytes_in_dir_excluding(path, skip_path, total, ctx);
+        else if (S_ISREG(st.st_mode)) {
+            if (st.st_size < 0 || (uint64_t)st.st_size > UINT64_MAX - *total) { errno = EOVERFLOW; rc = -1; }
+            else *total += (uint64_t)st.st_size;
         }
-
-        ssize_t n = read(in, buf, COPY_BLOCK_SIZE);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            log_message("ERROR", "Read failed for %s: %s", src, strerror(errno));
-            rc = -1;
-            break;
-        }
-        if (n == 0) break;
-
-        ssize_t off = 0;
-        while (off < n) {
-            ssize_t w = write(out, buf + off, (size_t)(n - off));
-            if (w <= 0) {
-                if (errno == EINTR) continue;
-                log_message("ERROR", "Write failed for %s: %s", dst, strerror(errno));
-                rc = -1;
-                break;
-            }
-            off += w;
-            pthread_mutex_lock(&app.mutex);
-            ctx->bytes_written += (uint64_t)w;
-            if (ctx->bytes_total > 0) {
-                ctx->progress = (double)ctx->bytes_written / (double)ctx->bytes_total * 100.0;
-                if (ctx->progress > 99.0) ctx->progress = 99.0;
-            }
-            char copied_buf[32], total_buf[32];
-            format_size(ctx->bytes_written, copied_buf, sizeof(copied_buf));
-            format_size(ctx->bytes_total, total_buf, sizeof(total_buf));
-            snprintf(ctx->message, sizeof(ctx->message), "Copying Windows files: %s / %s", copied_buf, total_buf);
-            pthread_mutex_unlock(&app.mutex);
-            write_status_snapshot_throttled(ctx, 0);
-        }
-
+        free(path);
         if (rc != 0) break;
     }
-
-    /* One final filesystem/device sync is much faster than fsync() on every copied file. */
-    free(buf);
-    if (close(in) != 0 && rc == 0) rc = -1;
-    if (close(out) != 0 && rc == 0) rc = -1;
-
-    if (rc == -2) {
-        log_message("INFO", "Copy cancelled");
-        return -2;
-    }
+    closedir(d);
     return rc;
 }
 
-static int copy_tree_excluding(const char *src, const char *dst,
-                               const char *skip_path, write_context_t *ctx) {
-    if (skip_path && strcmp(src, skip_path) == 0) {
-        log_message("INFO", "Skipping %s; it will be split directly to FAT32", src);
-        return 0;
+static int copy_file_stream(const char *src, const char *dst, write_context_t *ctx,
+                            unsigned char *buf, uint64_t *copied) {
+    int in = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (in < 0) return -1;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (out < 0) { close(in); return -1; }
+    int rc = 0;
+    for (;;) {
+        if (write_cancelled(ctx)) { rc = -2; break; }
+        ssize_t n = read(in, buf, COPY_BLOCK_SIZE);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { rc = -1; break; }
+        if (!n) break;
+        if (write_chunk_full(out, buf, (size_t)n, COPY_BLOCK_SIZE, ctx) != 0) {
+            rc = write_cancelled(ctx) ? -2 : -1;
+            break;
+        }
+        uint64_t previous = *copied;
+        *copied += (uint64_t)n;
+        if (ctx->sync_writes && *copied / (256ULL * 1024 * 1024) !=
+            previous / (256ULL * 1024 * 1024) && syncfs(out) != 0) {
+            rc = -1;
+            break;
+        }
+        report_transfer_progress(ctx, *copied, 0, 0);
     }
+    if (close(in) != 0 && rc == 0) rc = -1;
+    if (close(out) != 0 && rc == 0) rc = -1;
+    if (rc == -1) log_message("ERROR", "File copy failed for %s", dst);
+    return rc;
+}
 
+static int copy_tree_excluding(const char *src, const char *dst, const char *skip_path,
+                               write_context_t *ctx, unsigned char *buffer, uint64_t *copied) {
+    if (write_cancelled(ctx)) return -2;
+    if (skip_path && !strcmp(src, skip_path)) return 0;
     struct stat st;
-    if (lstat(src, &st) != 0) {
-        log_message("ERROR", "Cannot stat %s: %s", src, strerror(errno));
-        return -1;
+    if (lstat(src, &st) != 0) return -1;
+    if (S_ISREG(st.st_mode)) return copy_file_stream(src, dst, ctx, buffer, copied);
+    if (!S_ISDIR(st.st_mode)) return 0;
+    if (mkdir_p(dst, 0755) != 0) return -1;
+    DIR *dir = opendir(src);
+    if (!dir) return -1;
+    int rc = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { if (errno) rc = -1; break; }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        char *source_path = join_path(src, entry->d_name);
+        char *target_path = join_path(dst, entry->d_name);
+        if (!source_path || !target_path) rc = -1;
+        else rc = copy_tree_excluding(source_path, target_path, skip_path, ctx, buffer, copied);
+        free(source_path);
+        free(target_path);
+        if (rc != 0) break;
     }
-
-    if (S_ISDIR(st.st_mode)) {
-        if (mkdir_p(dst, 0755) != 0) {
-            log_message("ERROR", "Cannot create directory %s: %s", dst, strerror(errno));
-            return -1;
-        }
-
-        DIR *dir = opendir(src);
-        if (!dir) {
-            log_message("ERROR", "Cannot open directory %s: %s", src, strerror(errno));
-            return -1;
-        }
-
-        struct dirent *entry;
-        while ((entry = readdir(dir)) != NULL) {
-            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
-
-            char src_path[MAX_PATH_LEN];
-            char dst_path[MAX_PATH_LEN];
-            if (snprintf(src_path, sizeof(src_path), "%s/%s", src, entry->d_name) >= (int)sizeof(src_path) ||
-                snprintf(dst_path, sizeof(dst_path), "%s/%s", dst, entry->d_name) >= (int)sizeof(dst_path)) {
-                closedir(dir); errno = ENAMETOOLONG; return -1;
-            }
-
-            int rc = copy_tree_excluding(src_path, dst_path, skip_path, ctx);
-            if (rc != 0) {
-                closedir(dir);
-                return rc;
-            }
-        }
-
-        closedir(dir);
-        return 0;
-    }
-
-    if (S_ISREG(st.st_mode)) {
-        return copy_file_stream(src, dst, ctx);
-    }
-
-    return 0;
-}
-
-/* Compatibility wrapper for older code paths. */
-static int UI_UNUSED copy_file_recursive(const char *src, const char *dst, void *ctx) {
-    return copy_tree_excluding(src, dst, NULL, (write_context_t *)ctx);
-}
-
-static uint64_t count_files_in_dir(const char *dir) {
-    uint64_t count = 0;
-    DIR *d = opendir(dir);
-    if (!d) return 0;
-
-    struct dirent *entry;
-    while ((entry = readdir(d)) != NULL) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
-
-        char path[MAX_PATH_LEN];
-        snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name);
-
-        struct stat st;
-        if (lstat(path, &st) == 0) {
-            if (S_ISDIR(st.st_mode)) count += count_files_in_dir(path);
-            else if (S_ISREG(st.st_mode)) count++;
-        }
-    }
-
-    closedir(d);
-    return count;
+    closedir(dir);
+    return rc;
 }
 
 static int find_first_existing(char out[MAX_PATH_LEN], const char *base, const char *const names[]) {
@@ -1806,7 +1859,9 @@ static int validate_windows_iso_mount(const char *mount_point) {
         "bootmgr", "BOOTMGR", NULL
     };
     const char *const efi_boot_names[] = {
-        "efi/boot/bootx64.efi", "efi/Boot/bootx64.efi", "EFI/BOOT/BOOTX64.EFI", NULL
+        "efi/boot/bootx64.efi", "efi/Boot/bootx64.efi", "EFI/BOOT/BOOTX64.EFI",
+        "efi/boot/bootaa64.efi", "efi/Boot/bootaa64.efi", "EFI/BOOT/BOOTAA64.EFI",
+        "efi/boot/bootia32.efi", "efi/Boot/bootia32.efi", "EFI/BOOT/BOOTIA32.EFI", NULL
     };
 
     if (find_first_existing(path, mount_point, boot_wim_names) != 0) {
@@ -1845,7 +1900,9 @@ static int validate_usb_contents(const char *mount_point) {
         "sources/install.swm", "sources/INSTALL.SWM", "SOURCES/INSTALL.SWM", NULL
     };
     const char *const efi_names[] = {
-        "efi/boot/bootx64.efi", "efi/Boot/bootx64.efi", "EFI/BOOT/BOOTX64.EFI", NULL
+        "efi/boot/bootx64.efi", "efi/Boot/bootx64.efi", "EFI/BOOT/BOOTX64.EFI",
+        "efi/boot/bootaa64.efi", "efi/Boot/bootaa64.efi", "EFI/BOOT/BOOTAA64.EFI",
+        "efi/boot/bootia32.efi", "efi/Boot/bootia32.efi", "EFI/BOOT/BOOTIA32.EFI", NULL
     };
     const char *const setup_names[] = {
         "setup.exe", "SETUP.EXE", "sources/setup.exe", "SOURCES/SETUP.EXE", NULL
@@ -1919,6 +1976,7 @@ static int windows_usb_write(const char *iso_path, const char *device_path, writ
     uint64_t install_size = 0;
     int usb_mounted = 0;
     int iso_mounted = 0;
+    unsigned char *copy_buffer = NULL;
     int rc = -1;
 
     if (!iso_mount || !usb_mount) {
@@ -1928,8 +1986,6 @@ static int windows_usb_write(const char *iso_path, const char *device_path, writ
         return -1;
     }
 
-    snprintf(ctx->win_efi_mount, sizeof(ctx->win_efi_mount), "%s", iso_mount);
-    snprintf(ctx->win_ntfs_mount, sizeof(ctx->win_ntfs_mount), "%s", usb_mount);
 
     if (check_required_tools() != 0) {
         set_write_status(ctx, STATE_ERROR, -1.0, "Missing required system tools");
@@ -1943,7 +1999,6 @@ static int windows_usb_write(const char *iso_path, const char *device_path, writ
         goto cleanup;
     }
     iso_mounted = 1;
-    snprintf(ctx->win_loop_dev, sizeof(ctx->win_loop_dev), "%s", loop_dev);
 
     if (validate_windows_iso_mount(iso_mount) != 0) {
         set_write_status(ctx, STATE_ERROR, -1.0, "Not a valid Windows installer ISO");
@@ -1969,15 +2024,20 @@ static int windows_usb_write(const char *iso_path, const char *device_path, writ
     }
 
     const char *skip_path = needs_split ? install_image : NULL;
-    uint64_t bytes_to_copy = count_bytes_in_dir_excluding(iso_mount, skip_path);
+    uint64_t bytes_to_copy = 0;
+    if (count_bytes_in_dir_excluding(iso_mount, skip_path, &bytes_to_copy, ctx) != 0 ||
+        (needs_split && install_size > UINT64_MAX - bytes_to_copy)) {
+        set_write_status(ctx, STATE_ERROR, -1, "Cannot calculate Windows installer size");
+        goto cleanup;
+    }
+    pthread_mutex_lock(&app.mutex);
     ctx->bytes_total = bytes_to_copy + (needs_split ? install_size : 0);
     ctx->bytes_written = 0;
+    pthread_mutex_unlock(&app.mutex);
 #ifdef CLOCK_MONOTONIC
     clock_gettime(CLOCK_MONOTONIC, &ctx->mono_start);
     ctx->mono_last_status = ctx->mono_start;
 #endif
-    ctx->files_total = count_files_in_dir(iso_mount);
-    ctx->files_copied = 0;
 
     uint64_t dev_size = get_device_size(device_path);
     if (dev_size == 0) {
@@ -1986,31 +2046,47 @@ static int windows_usb_write(const char *iso_path, const char *device_path, writ
     }
 
     uint64_t safety_slack = 128ULL * 1024ULL * 1024ULL;
-    if (ctx->bytes_total + safety_slack > dev_size) {
+    if (ctx->bytes_total > dev_size || safety_slack > dev_size - ctx->bytes_total) {
         set_write_status(ctx, STATE_ERROR, -1.0, "Target USB is too small for this Windows ISO");
         goto cleanup;
     }
 
+    if (write_cancelled(ctx)) goto cleanup;
+    copy_buffer = malloc(COPY_BLOCK_SIZE);
+    if (!copy_buffer) {
+        set_write_status(ctx, STATE_ERROR, -1, "Cannot allocate file copy buffer");
+        goto cleanup;
+    }
     set_write_status(ctx, STATE_UNMOUNTING, 2.0, "Unmounting target USB...");
     if (unmount_device_linux_deep(device_path) != 0) {
         set_write_status(ctx, STATE_ERROR, -1.0, "Could not unmount all target filesystems (device busy)");
         goto cleanup;
     }
 
+    if (write_cancelled(ctx)) goto cleanup;
+    struct stat before_wipe;
+    if (target_has_critical_mount_linux(device_path) || stat(device_path, &before_wipe) != 0 ||
+        (uint64_t)before_wipe.st_ino != app.selected_device->node_inode ||
+        (uint64_t)before_wipe.st_rdev != app.selected_device->node_rdev ||
+        get_device_size(device_path) != app.selected_device->size) {
+        set_write_status(ctx, STATE_ERROR, -1.0, "Target device changed or became active");
+        goto cleanup;
+    }
     set_write_status(ctx, STATE_UNMOUNTING, 4.0, "Wiping target USB...");
     if (wipe_device_linux(device_path) != 0) {
         set_write_status(ctx, STATE_ERROR, -1.0, "Failed to wipe target USB");
         goto cleanup;
     }
 
+    if (write_cancelled(ctx)) goto cleanup;
     set_write_status(ctx, STATE_PREPARING, 8.0, "Creating Windows USB partition...");
     partition_scheme_t scheme = ctx->partition_scheme == PARTscheme_GPT ? PARTscheme_GPT : PARTscheme_MBR;
     if (create_windows_fat32_partition(device_path, scheme, data_partition, sizeof(data_partition)) != 0) {
         set_write_status(ctx, STATE_ERROR, -1.0, "Failed to create FAT32 partition");
         goto cleanup;
     }
-    snprintf(ctx->win_usb_device, sizeof(ctx->win_usb_device), "%s", data_partition);
 
+    if (write_cancelled(ctx)) goto cleanup;
     set_write_status(ctx, STATE_PREPARING, 12.0, "Formatting as FAT32...");
     if (format_partition(data_partition, "fat32", "WINUSB") != 0) {
         set_write_status(ctx, STATE_ERROR, -1.0, "Failed to format FAT32 partition");
@@ -2026,10 +2102,10 @@ static int windows_usb_write(const char *iso_path, const char *device_path, writ
     }
     usb_mounted = 1;
 
-    set_write_status(ctx, STATE_WRITING, 18.0,
-                     needs_split ? "Copying files, skipping large install.wim..." : "Copying Windows files...");
-
-    int copy_rc = copy_tree_excluding(iso_mount, usb_mount, skip_path, ctx);
+    start_transfer_progress(ctx, STATE_WRITING);
+    uint64_t copied = 0;
+    int copy_rc = copy_tree_excluding(iso_mount, usb_mount, skip_path, ctx, copy_buffer, &copied);
+    report_transfer_progress(ctx, copied, 0, 1);
     if (copy_rc == -2) {
         set_write_status(ctx, STATE_CANCELLED, -1.0, "Cancelled");
         goto cleanup;
@@ -2039,6 +2115,7 @@ static int windows_usb_write(const char *iso_path, const char *device_path, writ
         goto cleanup;
     }
 
+    if (write_cancelled(ctx)) goto cleanup;
     if (needs_split) {
         set_write_status(ctx, STATE_WRITING, ctx->progress, "Splitting install.wim for FAT32...");
         if (split_wim_to_usb(install_image, usb_mount) != 0) {
@@ -2054,6 +2131,7 @@ static int windows_usb_write(const char *iso_path, const char *device_path, writ
         }
     }
 
+    if (write_cancelled(ctx)) goto cleanup;
     set_write_status(ctx, STATE_SYNCING, 98.0, "Syncing USB...");
     int mount_fd = open(usb_mount, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (mount_fd >= 0) {
@@ -2078,6 +2156,7 @@ static int windows_usb_write(const char *iso_path, const char *device_path, writ
     rc = 0;
 
 cleanup:
+    free(copy_buffer);
     if (usb_mounted) {
         const char *umount_usb[] = {"umount", usb_mount, NULL};
         if (run_cmdv(umount_usb) != 0) {
@@ -2099,6 +2178,7 @@ cleanup:
 
     if (usb_mount) rmdir(usb_mount);
 
+    if (write_cancelled(ctx)) { rc = -1; set_write_status(ctx, STATE_CANCELLED, -1, "Cancelled"); }
     if (rc == 0) set_write_status(ctx, STATE_COMPLETE, 100.0, "Complete! Windows USB is ready.");
     if (rc != 0 && ctx->state != STATE_ERROR && ctx->state != STATE_CANCELLED) {
         set_write_status(ctx, STATE_ERROR, -1.0, "Windows USB creation failed");
@@ -2108,19 +2188,6 @@ cleanup:
 }
 #endif
 
-
-static int setup_windows_boot(const char *device_path, partition_scheme_t scheme) {
-    (void)device_path;
-    (void)scheme;
-    /*
-     * Never synthesize boot code onto an already-written image. A raw bootable image
-     * carries its own partition table/boot sectors, while Windows installer mode builds
-     * the FAT32 installer explicitly. Writing a fabricated 0x55AA sector here corrupts
-     * valid images instead of making them bootable.
-     */
-    log_message("INFO", "Bootability is provided by the source image or Windows installer mode");
-    return 0;
-}
 
 #if defined(__linux__)
 static int linux_block_name_from_path(const char *path, char *out, size_t out_len) {
@@ -2163,101 +2230,110 @@ static uint64_t read_u64_file(const char *path) {
 }
 #endif
 
-uint64_t get_device_size(const char *path) {
-    uint64_t size = 0;
+/* Query the actual open disk. Never infer write geometry from a pathname that
+ * may have been reused, or from a guessed 512-byte sector size. */
+static int get_disk_geometry(int fd, uint64_t *size, uint32_t *sector_size) {
+    *size = 0;
+    *sector_size = 0;
+#if defined(__linux__)
+    int sector = 0;
+    if (ioctl(fd, BLKSSZGET, &sector) != 0 || sector <= 0) return -1;
+    *sector_size = (uint32_t)sector;
+    if (ioctl(fd, BLKGETSIZE64, size) != 0) {
+        unsigned long sectors;
+        if (ioctl(fd, BLKGETSIZE, &sectors) != 0) return -1;
+        *size = (uint64_t)sectors * 512ULL;
+    }
+#elif defined(__APPLE__)
+    uint64_t blocks = 0;
+    if (ioctl(fd, DKIOCGETBLOCKSIZE, sector_size) != 0 ||
+        ioctl(fd, DKIOCGETBLOCKCOUNT, &blocks) != 0 || !*sector_size ||
+        blocks > UINT64_MAX / *sector_size) return -1;
+    *size = blocks * *sector_size;
+#elif defined(__FreeBSD__) || defined(__DragonFly__)
+    off_t media_size = 0;
+    unsigned int sector = 0;
+    if (ioctl(fd, DIOCGMEDIASIZE, &media_size) != 0 || media_size <= 0 ||
+        ioctl(fd, DIOCGSECTORSIZE, &sector) != 0) return -1;
+    *size = (uint64_t)media_size;
+    *sector_size = sector;
+#elif defined(__OpenBSD__) || defined(__NetBSD__)
+#ifdef DIOCGMEDIASIZE
+    off_t media_size = 0;
+    if (ioctl(fd, DIOCGMEDIASIZE, &media_size) == 0 && media_size > 0)
+        *size = (uint64_t)media_size;
+#endif
+#ifdef DIOCGSECTORSIZE
+    unsigned int sector = 0;
+    if (ioctl(fd, DIOCGSECTORSIZE, &sector) == 0) *sector_size = sector;
+#endif
+    if (!*size || !*sector_size) {
+        struct disklabel dl = {0};
+        if (ioctl(fd, DIOCGDINFO, &dl) != 0) return -1;
+        if (!*sector_size) *sector_size = dl.d_secsize;
+        if (!*size) {
+#ifdef DL_GETDSIZE
+            uint64_t sectors = DL_GETDSIZE(&dl);
+#else
+            uint64_t sectors = dl.d_secperunit;
+#endif
+            if (!*sector_size || sectors > UINT64_MAX / *sector_size) return -1;
+            *size = sectors * *sector_size;
+        }
+    }
+#elif defined(__sun)
+    struct dk_minfo minfo = {0};
+    if (ioctl(fd, DKIOCGMEDIAINFO, &minfo) != 0 || !minfo.dki_lbsize ||
+        minfo.dki_capacity > UINT64_MAX / minfo.dki_lbsize) return -1;
+    *size = (uint64_t)minfo.dki_capacity * minfo.dki_lbsize;
+    *sector_size = minfo.dki_lbsize;
+#else
+    (void)fd;
+    errno = ENOTSUP;
+    return -1;
+#endif
+    if (!*size || !*sector_size || *size % *sector_size) { errno = EINVAL; return -1; }
+    return 0;
+}
 
+uint64_t get_device_size(const char *path) {
 #if defined(__linux__)
     char block_name[128];
     if (linux_block_name_from_path(path, block_name, sizeof(block_name)) == 0) {
         char sysfs_path[512];
         snprintf(sysfs_path, sizeof(sysfs_path), "/sys/block/%s/size", block_name);
         uint64_t sectors = read_u64_file(sysfs_path);
-        if (sectors > 0) return sectors * 512ULL;
+        if (sectors > 0 && sectors <= UINT64_MAX / 512) return sectors * 512ULL;
     }
 #endif
-
-    int fd = open(path, O_RDONLY);
-    
-    if (fd < 0) return 0;
-    
-#if defined(__linux__)
-    if (ioctl(fd, BLKGETSIZE64, &size) != 0) {
-        unsigned long sectors = 0;
-        if (ioctl(fd, BLKGETSIZE, &sectors) == 0) {
-            size = sectors * 512ULL;
-        }
+    uint64_t size = 0;
+    uint32_t sector = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd >= 0) {
+        if (get_disk_geometry(fd, &size, &sector) != 0) size = 0;
+        close(fd);
     }
-#elif defined(__APPLE__)
-    uint32_t block_size = 0;
-    uint64_t block_count = 0;
-    if (ioctl(fd, DKIOCGETBLOCKSIZE, &block_size) == 0 &&
-        ioctl(fd, DKIOCGETBLOCKCOUNT, &block_count) == 0) {
-        size = (uint64_t)block_size * block_count;
-    }
-#elif defined(__FreeBSD__) || defined(__DragonFly__)
-    off_t media_size = 0;
-    if (ioctl(fd, DIOCGMEDIASIZE, &media_size) == 0) {
-        size = (uint64_t)media_size;
-    }
-#elif defined(__OpenBSD__) || defined(__NetBSD__)
-    struct disklabel dl;
-    memset(&dl, 0, sizeof(dl));
-    if (ioctl(fd, DIOCGDINFO, &dl) == 0) {
-        size = (uint64_t)dl.d_secsize * dl.d_secperunit;
-    }
-#elif defined(__sun)
-    struct dk_minfo minfo;
-    memset(&minfo, 0, sizeof(minfo));
-    if (ioctl(fd, DKIOCGMEDIAINFO, &minfo) == 0) {
-        size = minfo.dki_capacity * minfo.dki_lbsize;
-    }
-#else
-    off_t end = lseek(fd, 0, SEEK_END);
-    if (end > 0) size = (uint64_t)end;
-    lseek(fd, 0, SEEK_SET);
-#endif
-    
-    close(fd);
     return size;
 }
 
 uint32_t get_device_sector_size(const char *path) {
-    uint32_t sector_size = 512;
-
 #if defined(__linux__)
     char block_name[128];
     if (linux_block_name_from_path(path, block_name, sizeof(block_name)) == 0) {
         char sysfs_path[512];
         snprintf(sysfs_path, sizeof(sysfs_path), "/sys/block/%s/queue/logical_block_size", block_name);
-        uint64_t ss = read_u64_file(sysfs_path);
-        if (ss > 0 && ss <= UINT32_MAX) return (uint32_t)ss;
+        uint64_t sector = read_u64_file(sysfs_path);
+        if (sector > 0 && sector <= UINT32_MAX) return (uint32_t)sector;
     }
 #endif
-
-    int fd = open(path, O_RDONLY);
-    
-    if (fd < 0) return sector_size;
-    
-#if defined(__linux__)
-    int ss = 0;
-    if (ioctl(fd, BLKSSZGET, &ss) == 0 && ss > 0) {
-        sector_size = (uint32_t)ss;
+    uint64_t size = 0;
+    uint32_t sector = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd >= 0) {
+        if (get_disk_geometry(fd, &size, &sector) != 0) sector = 0;
+        close(fd);
     }
-#elif defined(__APPLE__)
-    ioctl(fd, DKIOCGETBLOCKSIZE, &sector_size);
-#elif defined(__FreeBSD__) || defined(__DragonFly__)
-    u_int ss = 0;
-    if (ioctl(fd, DIOCGSECTORSIZE, &ss) == 0 && ss > 0) {
-        sector_size = ss;
-    }
-#elif defined(__OpenBSD__) || defined(__NetBSD__)
-    struct disklabel dl = {0};
-    if (ioctl(fd, DIOCGDINFO, &dl) == 0 && dl.d_secsize > 0)
-        sector_size = (uint32_t)dl.d_secsize;
-#endif
-    
-    close(fd);
-    return sector_size;
+    return sector;
 }
 
 int is_device_removable(const char *path) {
@@ -2300,6 +2376,15 @@ int is_device_readonly(const char *path) {
         if (ro != 0) return 1;
     }
 #endif
+#if defined(__APPLE__)
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd >= 0) {
+        uint32_t writable = 0;
+        int result = ioctl(fd, DKIOCISWRITABLE, &writable);
+        close(fd);
+        if (result == 0) return writable == 0;
+    }
+#endif
 #ifdef BLKROGET
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
@@ -2309,6 +2394,7 @@ int is_device_readonly(const char *path) {
     }
 #endif
     /* Permission denial is not the same thing as hardware/media read-only. */
+    (void)path;
     return 0;
 }
 
@@ -2367,7 +2453,7 @@ int enumerate_devices_linux(device_t *devices, int max_devices) {
     int count = 0;
     DIR *dir = opendir("/sys/block");
     
-    if (!dir) return 0;
+    if (!dir) return -1;
     
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL && count < max_devices) {
@@ -2386,6 +2472,7 @@ int enumerate_devices_linux(device_t *devices, int max_devices) {
         
         snprintf(dev->path, sizeof(dev->path), "/dev/%s", entry->d_name);
         snprintf(dev->name, sizeof(dev->name), "%s", entry->d_name);
+        if (!valid_target_device_path(dev->path)) continue;
         
         dev->size = get_device_size(dev->path);
         if (dev->size == 0) continue;
@@ -2409,80 +2496,110 @@ int enumerate_devices_linux(device_t *devices, int max_devices) {
 #endif
 }
 
+/* Return a whole-disk raw path for either macOS spelling. Partitions and
+ * arbitrary character devices are never valid targets. */
+static int UI_UNUSED macos_raw_path(const char *path, char *out, size_t len) {
+    const char *number;
+    if (!strncmp(path, "/dev/rdisk", 10)) number = path + 10;
+    else if (!strncmp(path, "/dev/disk", 9)) number = path + 9;
+    else return -1;
+    if (!*number || number[strspn(number, "0123456789")]) return -1;
+    int n = snprintf(out, len, "/dev/rdisk%s", number);
+    return n > 0 && (size_t)n < len ? 0 : -1;
+}
+
+/* diskutil's C-locale text has one key/value per line. */
+static int UI_UNUSED diskutil_field(const char *text, const char *key, char *out, size_t len) {
+    size_t key_len = strlen(key);
+    for (const char *line = text; *line;) {
+        const char *end = strchr(line, '\n');
+        if (!end) end = line + strlen(line);
+        const char *value = line;
+        while (value < end && (*value == ' ' || *value == '\t')) ++value;
+        if ((size_t)(end - value) > key_len && !memcmp(value, key, key_len) &&
+            value[key_len] == ':') {
+            value += key_len + 1;
+            while (value < end && (*value == ' ' || *value == '\t')) ++value;
+            while (end > value && (end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) --end;
+            size_t n = (size_t)(end - value);
+            if (n >= len) return -1;
+            memcpy(out, value, n);
+            out[n] = '\0';
+            return 0;
+        }
+        line = *end ? end + 1 : end;
+    }
+    return -1;
+}
+
+static int UI_UNUSED parse_macos_disk_info(const char *info, device_t *dev) {
+    char value[512];
+    if (diskutil_field(info, "Whole", value, sizeof(value)) != 0 || strcmp(value, "Yes") != 0 ||
+        diskutil_field(info, "Device Location", value, sizeof(value)) != 0 || strcmp(value, "External") != 0)
+        return -1;
+    if (diskutil_field(info, "Virtual", value, sizeof(value)) == 0 && strcmp(value, "No") != 0)
+        return -1;
+    if (diskutil_field(info, "Disk Size", value, sizeof(value)) == 0 ||
+        diskutil_field(info, "Total Size", value, sizeof(value)) == 0) {
+        const char *bytes = strchr(value, '(');
+        if (bytes) {
+            char *end = NULL;
+            errno = 0;
+            unsigned long long result = strtoull(bytes + 1, &end, 10);
+            if (!errno && end != bytes + 1 && !strncmp(end, " Bytes", 6))
+                dev->size = (uint64_t)result;
+        }
+    }
+    if (diskutil_field(info, "Device Block Size", value, sizeof(value)) == 0) {
+        unsigned int sector;
+        if (sscanf(value, "%u", &sector) == 1) dev->sector_size = sector;
+    }
+    if (diskutil_field(info, "Media Read-Only", value, sizeof(value)) == 0)
+        dev->readonly = strcmp(value, "No") != 0;
+    else dev->readonly = 1;
+    if (diskutil_field(info, "Device / Media Name", value, sizeof(value)) == 0)
+        snprintf(dev->model, sizeof(dev->model), "%s", value);
+    if (diskutil_field(info, "Protocol", value, sizeof(value)) == 0)
+        snprintf(dev->bus, sizeof(dev->bus), "%s", value);
+    return 0;
+}
+
+static int UI_UNUSED parse_macos_external_heading(const char *line, char *path, size_t len) {
+    if (strncmp(line, "/dev/disk", 9) != 0 || !strstr(line, "(external, physical)")) return -1;
+    char node[64];
+    if (sscanf(line, "%63s", node) != 1) return -1;
+    return macos_raw_path(node, path, len);
+}
+
 int enumerate_devices_macos(device_t *devices, int max_devices) {
 #if defined(__APPLE__)
     int count = 0;
     char *listing = malloc(256 * 1024);
-    if (!listing) return 0;
+    if (!listing) return -1;
     const char *args[] = {"diskutil", "list", NULL};
     if (run_cmdv_capture(args, listing, 256 * 1024) != 0) {
-        free(listing); return 0;
+        free(listing);
+        return -1;
     }
     char *save = NULL;
-    char *line = strtok_r(listing, "\n", &save);
-    while (line && count < max_devices) {
-        if (strncmp(line, "/dev/disk", 9) != 0) { line = strtok_r(NULL, "\n", &save); continue; }
-        /* The diskutil heading is e.g. /dev/disk0 (internal, physical).
-         * Inspect it BEFORE truncating at the first whitespace. */
-        if (!strstr(line, "(external, physical)")) {
-            line = strtok_r(NULL, "\n", &save);
-            continue;
-        }
-        char *space = strpbrk(line, " \t");
-        if (space) *space = '\0';
-        
+    for (char *line = strtok_r(listing, "\n", &save); line && count < max_devices;
+         line = strtok_r(NULL, "\n", &save)) {
         device_t *dev = &devices[count];
-        memset(dev, 0, sizeof(device_t));
-        
-        /* Raw /dev/rdiskN is much faster for unbuffered device writes on macOS. */
-        snprintf(dev->path, sizeof(dev->path), "/dev/r%s", line + 5);
-        char *name = strrchr(line, '/');
-        snprintf(dev->name, sizeof(dev->name), "%s", name ? name + 1 : line);
-        
-        dev->size = get_device_size(dev->path);
-        dev->sector_size = get_device_sector_size(dev->path);
+        memset(dev, 0, sizeof(*dev));
+        if (parse_macos_external_heading(line, dev->path, sizeof(dev->path)) != 0)
+            continue;
+        snprintf(dev->name, sizeof(dev->name), "%s", dev->path + 6);
         dev->removable = 1;
-        dev->readonly = is_device_readonly(dev->path);
-        snprintf(dev->model, sizeof(dev->model), "macOS disk %s", dev->name);
-        /* Unprivileged users may not be able to open /dev/rdisk*, even though
-         * diskutil exposes disk geometry. Use its documented `info` command as
-         * a discovery fallback; the privileged writer rechecks with ioctl. */
-        if (!dev->size) {
-            char *info = malloc(32 * 1024);
-            if (info) {
-                const char *info_args[] = {"diskutil", "info", line, NULL};
-                if (run_cmdv_capture(info_args, info, 32 * 1024) == 0) {
-                    char *mediasize = strstr(info, "Disk Size:");
-                    if (mediasize) {
-                        char *open_paren = strchr(mediasize, '(');
-                        if (open_paren) {
-                            char *end = NULL;
-                            errno = 0;
-                            unsigned long long bytes = strtoull(open_paren + 1, &end, 10);
-                            if (!errno && end && strstr(end, "Bytes") && bytes)
-                                dev->size = (uint64_t)bytes;
-                        }
-                    }
-                    char *sector_text = strstr(info, "Device Block Size:");
-                    if (sector_text) {
-                        unsigned block = 0;
-                        if (sscanf(sector_text + strlen("Device Block Size:"), "%u", &block) == 1 && block)
-                            dev->sector_size = block;
-                    }
-                    char *readonly = strstr(info, "Media Read-Only:");
-                    if (readonly) {
-                        readonly += strlen("Media Read-Only:");
-                        while (*readonly == ' ' || *readonly == '\t') readonly++;
-                        if (!strncmp(readonly, "Yes", 3)) dev->readonly = 1;
-                    }
-                }
-                free(info);
-            }
-        }
-        if (dev->size == 0) { line = strtok_r(NULL, "\n", &save); continue; }
 
-        count++;
-        line = strtok_r(NULL, "\n", &save);
+        /* diskutil supplies geometry without requiring an unprivileged open of rdisk. */
+        char info[32 * 1024];
+        const char *info_args[] = {"diskutil", "info", dev->path, NULL};
+        if (run_cmdv_capture(info_args, info, sizeof(info)) != 0 ||
+            parse_macos_disk_info(info, dev) != 0) continue;
+        if (!dev->size) dev->size = get_device_size(dev->path);
+        if (!dev->sector_size) dev->sector_size = get_device_sector_size(dev->path);
+        if (!dev->model[0]) snprintf(dev->model, sizeof(dev->model), "macOS disk %s", dev->name);
+        if (dev->size && dev->sector_size) ++count;
     }
     free(listing);
     return count;
@@ -2494,15 +2611,15 @@ int enumerate_devices_macos(device_t *devices, int max_devices) {
 }
 
 int enumerate_devices_freebsd(device_t *devices, int max_devices) {
-#if defined(__FreeBSD__) || defined(__DragonFly__)
+#if defined(__FreeBSD__)
     char *listing = malloc(256 * 1024);
     if (!listing) return 0;
     const char *args[] = {"geom", "disk", "list", NULL};
-    if (run_cmdv_capture(args, listing, 256 * 1024) != 0) { free(listing); return 0; }
+    if (run_cmdv_capture(args, listing, 256 * 1024) != 0) { free(listing); return -1; }
     int count = 0;
     char *save = NULL;
     device_t *current = NULL;
-    for (char *line = strtok_r(listing, "\n", &save); line && count < max_devices;
+    for (char *line = strtok_r(listing, "\n", &save); line;
          line = strtok_r(NULL, "\n", &save)) {
         char name[128];
         if (sscanf(line, "Geom name: %127s", name) == 1) {
@@ -2542,6 +2659,34 @@ int enumerate_devices_freebsd(device_t *devices, int max_devices) {
         ++visible;
     }
     return visible;
+#elif defined(__DragonFly__)
+    /* DragonFly uses native disk slices, rather than FreeBSD's GEOM. */
+    DIR *dir = opendir("/dev");
+    if (!dir) return -1;
+    const char *prefixes[] = {"da", "ad", "ada", "nvme", "nvd", "mmcsd", NULL};
+    int count = 0;
+    struct dirent *entry;
+    while (count < max_devices && (entry = readdir(dir)) != NULL) {
+        int whole = 0;
+        for (int i = 0; prefixes[i]; ++i) {
+            size_t prefix = strlen(prefixes[i]);
+            if (strncmp(entry->d_name, prefixes[i], prefix)) continue;
+            const char *unit = entry->d_name + prefix;
+            if (*unit && !unit[strspn(unit, "0123456789")]) whole = 1;
+        }
+        if (!whole) continue;
+        device_t *dev = &devices[count];
+        memset(dev, 0, sizeof(*dev));
+        snprintf(dev->path, sizeof(dev->path), "/dev/%s", entry->d_name);
+        snprintf(dev->name, sizeof(dev->name), "%s", entry->d_name);
+        dev->size = get_device_size(dev->path);
+        dev->sector_size = get_device_sector_size(dev->path);
+        dev->removable = is_device_removable(dev->path);
+        dev->readonly = is_device_readonly(dev->path);
+        if (dev->size && dev->sector_size) ++count;
+    }
+    closedir(dir);
+    return count;
 #else
     (void)devices; (void)max_devices;
     return 0;
@@ -2568,12 +2713,17 @@ int enumerate_devices_openbsd(device_t *devices, int max_devices) {
                 device_t *dev = &devices[count];
                 memset(dev, 0, sizeof(device_t));
                 
+#ifdef RAW_PART
+                snprintf(dev->path, sizeof(dev->path), "/dev/r%s%c", token, 'a' + RAW_PART);
+#else
                 snprintf(dev->path, sizeof(dev->path), "/dev/r%sc", token);
+#endif
                 strncpy(dev->name, token, sizeof(dev->name) - 1);
                 
                 dev->size = get_device_size(dev->path);
                 if (dev->size > 0) {
-                    dev->sector_size = 512;
+                    dev->sector_size = get_device_sector_size(dev->path);
+                    dev->readonly = is_device_readonly(dev->path);
                     dev->removable = (strncmp(token, "sd", 2) == 0);
                     count++;
                 }
@@ -2594,6 +2744,10 @@ int enumerate_devices_openbsd(device_t *devices, int max_devices) {
 int enumerate_devices_netbsd(device_t *devices, int max_devices) {
 #if defined(__NetBSD__)
     int count = 0;
+    int raw_partition = -1;
+    size_t raw_size = sizeof(raw_partition);
+    if (sysctlbyname("kern.rawpartition", &raw_partition, &raw_size, NULL, 0) != 0 ||
+        raw_partition < 0 || raw_partition > 25) return -1;
     char line[4096];
     const char *args[] = {"sysctl", "-n", "hw.disknames", NULL};
     if (run_cmdv_capture(args, line, sizeof(line)) == 0) {
@@ -2601,20 +2755,18 @@ int enumerate_devices_netbsd(device_t *devices, int max_devices) {
         while (token && count < max_devices) {
             token[strcspn(token, "\n")] = '\0';
             
-            if (strncmp(token, "cd", 2) != 0 && strncmp(token, "fd", 2) != 0) {
+            if (strncmp(token, "cd", 2) != 0 && strncmp(token, "fd", 2) != 0 &&
+                strncmp(token, "dk", 2) != 0 && *token) {
                 device_t *dev = &devices[count];
                 memset(dev, 0, sizeof(device_t));
                 
-                int raw_partition = 2;
-                size_t raw_size = sizeof(raw_partition);
-                (void)sysctlbyname("kern.rawpartition", &raw_partition, &raw_size, NULL, 0);
-                if (raw_partition < 0 || raw_partition > 25) raw_partition = 2;
                 snprintf(dev->path, sizeof(dev->path), "/dev/r%s%c", token, 'a' + raw_partition);
                 strncpy(dev->name, token, sizeof(dev->name) - 1);
                 
                 dev->size = get_device_size(dev->path);
                 if (dev->size > 0) {
-                    dev->sector_size = 512;
+                    dev->sector_size = get_device_sector_size(dev->path);
+                    dev->readonly = is_device_readonly(dev->path);
                     dev->removable = (strncmp(token, "sd", 2) == 0);
                     count++;
                 }
@@ -2651,7 +2803,7 @@ int enumerate_devices_solaris(device_t *devices, int max_devices) {
         
         dev->size = get_device_size(dev->path);
         if (dev->size > 0) {
-            dev->sector_size = 512;
+            dev->sector_size = get_device_sector_size(dev->path);
             count++;
         }
     }
@@ -2690,28 +2842,75 @@ int enumerate_devices_generic(device_t *devices, int max_devices) {
 }
 
 int enumerate_devices(device_t *devices, int max_devices) {
+    int count;
     switch (app.os) {
         case OS_LINUX:
-            return enumerate_devices_linux(devices, max_devices);
+            count = enumerate_devices_linux(devices, max_devices); break;
         case OS_MACOS:
-            return enumerate_devices_macos(devices, max_devices);
+            count = enumerate_devices_macos(devices, max_devices); break;
         case OS_FREEBSD:
         case OS_DRAGONFLY:
         case OS_MIDNIGHTBSD:
         case OS_HARDENEDBSD:
         case OS_GHOSTBSD:
         case OS_TRUEOS:
-            return enumerate_devices_freebsd(devices, max_devices);
+            count = enumerate_devices_freebsd(devices, max_devices); break;
         case OS_OPENBSD:
-            return enumerate_devices_openbsd(devices, max_devices);
+            count = enumerate_devices_openbsd(devices, max_devices); break;
         case OS_NETBSD:
-            return enumerate_devices_netbsd(devices, max_devices);
+            count = enumerate_devices_netbsd(devices, max_devices); break;
         case OS_SOLARIS:
         case OS_ILLUMOS:
-            return enumerate_devices_solaris(devices, max_devices);
+            count = enumerate_devices_solaris(devices, max_devices); break;
         default:
-            return enumerate_devices_generic(devices, max_devices);
+            count = enumerate_devices_generic(devices, max_devices); break;
     }
+    if (count < 0) return count;
+    int visible = 0;
+    for (int i = 0; i < count; ++i) {
+        device_t *dev = &devices[i];
+        struct stat st;
+        if (stat(dev->path, &st) != 0 ||
+            !(S_ISBLK(st.st_mode) || S_ISCHR(st.st_mode))) continue;
+        dev->node_inode = (uint64_t)st.st_ino;
+        dev->node_rdev = (uint64_t)st.st_rdev;
+#if defined(__linux__)
+        char seq_path[512];
+        snprintf(seq_path, sizeof(seq_path), "/sys/block/%s/diskseq", dev->name);
+        dev->disk_sequence = read_u64_file(seq_path);
+#endif
+        if (visible != i) devices[visible] = *dev;
+        ++visible;
+    }
+    return visible;
+}
+
+static void device_identity(const device_t *device, char *out, size_t len) {
+    snprintf(out, len, "%" PRIu64 ":%" PRIu64 ":%" PRIu64 ":%" PRIu64,
+             device->size, device->node_inode, device->node_rdev, device->disk_sequence);
+}
+
+static int same_device(const device_t *a, const device_t *b) {
+    return !strcmp(a->path, b->path) && a->size == b->size &&
+           a->node_inode == b->node_inode && a->node_rdev == b->node_rdev &&
+           a->disk_sequence == b->disk_sequence;
+}
+
+static int disk_writes_supported(void) {
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || \
+    defined(__DragonFly__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+static int windows_mode_supported(void) {
+#if defined(__linux__)
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 /* For non-Linux systems, require a successful whole-disk unmount and verify
@@ -2719,19 +2918,26 @@ int enumerate_devices(device_t *devices, int max_devices) {
  * Solaris/AIX/etc. need separate vetted mount/swap backends: fail closed. */
 #if defined(__NetBSD__)
 typedef struct statvfs ui_mount_stat_t;
+#define UI_MOUNT_NOWAIT ST_NOWAIT
 #else
 /* This type is only used on BSD/macOS inside platform-specific blocks. */
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__DragonFly__) || defined(__OpenBSD__)
 typedef struct statfs ui_mount_stat_t;
+#define UI_MOUNT_NOWAIT MNT_NOWAIT
 #endif
 #endif
 
 static int UI_UNUSED source_matches_whole_disk(const char *device, const char *source) {
 #if defined(__APPLE__)
     char normalized[MAX_PATH_LEN];
+    char normalized_source[MAX_PATH_LEN];
     if (!strncmp(device, "/dev/rdisk", 10)) {
         snprintf(normalized, sizeof(normalized), "/dev/disk%s", device + 10);
         device = normalized;
+    }
+    if (!strncmp(source, "/dev/rdisk", 10)) {
+        snprintf(normalized_source, sizeof(normalized_source), "/dev/disk%s", source + 10);
+        source = normalized_source;
     }
 #elif defined(__OpenBSD__) || defined(__NetBSD__)
     char normalized[MAX_PATH_LEN];
@@ -2745,24 +2951,241 @@ static int UI_UNUSED source_matches_whole_disk(const char *device, const char *s
             source[prefix] >= 'a' && source[prefix] <= 'p' && source[prefix+1] == '\0') return 1;
     }
 #endif
+#if defined(__FreeBSD__) || defined(__DragonFly__)
+    size_t prefix = strlen(device);
+    if (prefix && !strncmp(device, source, prefix) && isdigit((unsigned char)device[prefix - 1]) &&
+        source[prefix] >= 'a' && source[prefix] <= 'p' && source[prefix + 1] == '\0') return 1;
+#endif
     return !strcmp(device, source) || is_child_partition_path(device, source);
 }
+
+static int UI_UNUSED critical_mount_point(const char *path) {
+    return !strcmp(path, "/") || !strcmp(path, "/usr") || !strcmp(path, "/var") ||
+           !strcmp(path, "/boot") || !strcmp(path, "/boot/efi") || !strcmp(path, "/home") ||
+           !strcmp(path, "/System/Volumes/Data") || !strcmp(path, "/System/Volumes/VM");
+}
+
+static int UI_UNUSED macos_source_whole(const char *source, char *out, size_t len) {
+    if (!strncmp(source, "/dev/", 5)) source += 5;
+    if (!strncmp(source, "rdisk", 5)) ++source;
+    if (strncmp(source, "disk", 4)) return -1;
+    size_t digits = strspn(source + 4, "0123456789");
+    if (!digits) return -1;
+    int n = snprintf(out, len, "/dev/rdisk%.*s", (int)digits, source + 4);
+    return n > 0 && (size_t)n < len ? 0 : -1;
+}
+
+/* APFS volumes and snapshots live on synthesized disks. Find their physical
+ * stores in diskutil's listing, including containers using more than one disk. */
+static int UI_UNUSED macos_mount_relationship(const char *listing, const char *target,
+                                               const char *source) {
+    char source_whole[64], target_whole[64];
+    if (macos_source_whole(source, source_whole, sizeof(source_whole)) != 0 ||
+        macos_source_whole(target, target_whole, sizeof(target_whole)) != 0) return -1;
+    if (!strcmp(source_whole, target_whole)) return 1;
+    int in_container = 0, stores = 0;
+    for (const char *p = listing; *p;) {
+        const char *end = strchr(p, '\n');
+        if (!end) end = p + strlen(p);
+        char line[1024];
+        size_t n = (size_t)(end - p);
+        if (n >= sizeof(line)) return -1;
+        memcpy(line, p, n); line[n] = '\0';
+        p = *end ? end + 1 : end;
+        if (!strncmp(line, "/dev/disk", 9)) {
+            if (in_container) break;
+            char whole[64];
+            if (macos_source_whole(line, whole, sizeof(whole)) != 0 ||
+                strcmp(whole, source_whole)) continue;
+            if (strstr(line, "physical)") || strstr(line, "disk image)")) return 0;
+            in_container = 1;
+        } else if (in_container) {
+            const char *store = strstr(line, "Physical Store");
+            if (!store) continue;
+            while ((store = strstr(store, "disk")) != NULL) {
+                char whole[64];
+                if (macos_source_whole(store, whole, sizeof(whole)) == 0) {
+                    ++stores;
+                    if (!strcmp(whole, target_whole)) return 1;
+                }
+                store += 4;
+            }
+        }
+    }
+    return in_container && stores ? 0 : -1;
+}
+
+#if defined(__FreeBSD__) || defined(__DragonFly__) || defined(__OpenBSD__) || defined(__NetBSD__)
+/* Match GEOM provider names beneath a physical disk, including GPT labels
+ * and encryption providers that do not share the disk's /dev name. */
+static int UI_UNUSED geom_mount_relationship(const char *listing, const char *target,
+                                              const char *source) {
+    if (!strncmp(target, "/dev/", 5)) target += 5;
+    if (!strncmp(source, "/dev/", 5)) source += 5;
+    int under_target = 0, found = 0;
+    for (const char *line = listing; *line;) {
+        const char *end = strchr(line, '\n');
+        if (!end) end = line + strlen(line);
+        int level;
+        char kind[64], provider[MAX_PATH_LEN];
+        if (sscanf(line, "%d %63s %4095s", &level, kind, provider) == 3) {
+            if (level == 0) under_target = !strcmp(kind, "DISK") && !strcmp(provider, target);
+            if (!strcmp(provider, source)) {
+                if (under_target) return 1;
+                found = 1;
+            }
+        }
+        line = *end ? end + 1 : end;
+    }
+    return found ? 0 : -1;
+}
+
+static int bsd_mount_relationship(const char *device, const char *source) {
+    if (source_matches_whole_disk(device, source)) return 1;
+    if (strncmp(source, "/dev/", 5) != 0) return -1;
+    char resolved[MAX_PATH_LEN];
+    if (realpath(source, resolved) && strcmp(source, resolved)) {
+        if (source_matches_whole_disk(device, resolved)) return 1;
+        source = resolved;
+    }
+#if defined(__FreeBSD__)
+    char *graph = malloc(1024 * 1024);
+    if (!graph) return -1;
+    const char *args[] = {"sysctl", "-n", "kern.geom.conftxt", NULL};
+    int result = run_cmdv_capture(args, graph, 1024 * 1024) == 0 ?
+                 geom_mount_relationship(graph, device, source) : -1;
+    free(graph);
+    return result;
+#else
+#if defined(__NetBSD__)
+    if (!strncmp(source, "/dev/dk", 7) || !strncmp(source, "/dev/rdk", 8)) {
+        char raw[MAX_PATH_LEN];
+        if (!strncmp(source, "/dev/dk", 7)) snprintf(raw, sizeof(raw), "/dev/r%s", source + 5);
+        else snprintf(raw, sizeof(raw), "%s", source);
+        int fd = open(raw, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        struct dkwedge_info wedge = {0};
+        int rc = fd >= 0 ? ioctl(fd, DIOCGWEDGEINFO, &wedge) : -1;
+        if (fd >= 0) close(fd);
+        if (rc != 0) return -1;
+        char parent[MAX_PATH_LEN];
+        snprintf(parent, sizeof(parent), "/dev/%sa", wedge.dkw_parent);
+        if (source_matches_whole_disk(device, parent)) return 1;
+        /* Virtual wedge parents require an OS-specific mapper. */
+        if (!strncmp(wedge.dkw_parent, "raid", 4) || !strncmp(wedge.dkw_parent, "cgd", 3))
+            return -1;
+        return 0;
+    }
+#endif
+    const char *name = source + 5;
+    if (*name == 'r') ++name;
+    const char *prefixes[] = {"da", "ada", "ad", "sd", "wd", "ld", "nvme", "nvd", "mmcsd", "cd", NULL};
+    for (int i = 0; prefixes[i]; ++i) {
+        size_t n = strlen(prefixes[i]);
+        if (!strncmp(name, prefixes[i], n) && isdigit((unsigned char)name[n])) return 0;
+    }
+    return -1;
+#endif
+}
+
+static int bsd_active_zpool_unsafe(const char *device) {
+#if defined(__FreeBSD__) || defined(__NetBSD__)
+    char *listing = malloc(256 * 1024);
+    if (!listing) return 1;
+    const char *args[] = {"zpool", "status", "-P", NULL};
+    int unsafe = run_cmdv_capture(args, listing, 256 * 1024) != 0;
+    int found = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(listing, "\n", &save); line && !unsafe;
+         line = strtok_r(NULL, "\n", &save)) {
+        char path[MAX_PATH_LEN];
+        if (sscanf(line, "%4095s", path) != 1 || strncmp(path, "/dev/", 5)) continue;
+        found = 1;
+        if (bsd_mount_relationship(device, path) != 0) unsafe = 1;
+    }
+    free(listing);
+    return unsafe || !found;
+#else
+    (void)device;
+    return 1;
+#endif
+}
+
+static int bsd_swap_path_unsafe(const char *device, const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return 1;
+    if (S_ISBLK(st.st_mode) || S_ISCHR(st.st_mode)) return bsd_mount_relationship(device, path) != 0;
+    if (!S_ISREG(st.st_mode)) return 1;
+    ui_mount_stat_t fs;
+#if defined(__NetBSD__)
+    if (statvfs(path, &fs) != 0) return 1;
+#else
+    if (statfs(path, &fs) != 0) return 1;
+#endif
+    if (!strcmp(fs.f_fstypename, "zfs")) return bsd_active_zpool_unsafe(device);
+    return bsd_mount_relationship(device, fs.f_mntfromname) != 0;
+}
+
+static int bsd_target_has_swap(const char *device) {
+#if defined(__OpenBSD__) || defined(__NetBSD__)
+    int count = swapctl(SWAP_NSWAP, NULL, 0);
+    if (count <= 0) return count < 0;
+    struct swapent *entries = calloc((size_t)count, sizeof(*entries));
+    if (!entries) return 1;
+    int found = swapctl(SWAP_STATS, entries, count);
+    int unsafe = found < 0 || found > count;
+    for (int i = 0; !unsafe && i < found; ++i)
+        unsafe = bsd_swap_path_unsafe(device, entries[i].se_path);
+    free(entries);
+    return unsafe;
+#else
+    char listing[32 * 1024];
+    const char *args[] = {"swapinfo", "-k", NULL};
+    if (run_cmdv_capture(args, listing, sizeof(listing)) != 0) return 1;
+    char *save = NULL;
+    for (char *line = strtok_r(listing, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        char path[MAX_PATH_LEN];
+        if (sscanf(line, "%4095s", path) == 1 && path[0] == '/' &&
+            bsd_swap_path_unsafe(device, path)) return 1;
+    }
+    return 0;
+#endif
+}
+#endif
 
 static int UI_UNUSED target_has_critical_mount_portable(const char *device) {
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__DragonFly__) || \
     defined(__OpenBSD__) || defined(__NetBSD__)
     ui_mount_stat_t *mounts = NULL;
-    int count = getmntinfo(&mounts, MNT_NOWAIT);
+    int count = getmntinfo(&mounts, UI_MOUNT_NOWAIT);
     if (count <= 0 || !mounts) return 1;
-    for (int i = 0; i < count; i++) {
-        const char *source = mounts[i].f_mntfromname;
-        if (source_matches_whole_disk(device, source)) {
-            const char *mp = mounts[i].f_mntonname;
-            if (!strcmp(mp, "/") || !strcmp(mp, "/usr") || !strcmp(mp, "/var") ||
-                !strcmp(mp, "/boot") || !strcmp(mp, "/home")) return 1;
+#if defined(__APPLE__)
+    char *listing = malloc(256 * 1024);
+    if (!listing) return 1;
+    const char *args[] = {"diskutil", "list", NULL};
+    if (run_cmdv_capture(args, listing, 256 * 1024) != 0) { free(listing); return 1; }
+    int unsafe = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!critical_mount_point(mounts[i].f_mntonname)) continue;
+        if (macos_mount_relationship(listing, device, mounts[i].f_mntfromname) != 0) {
+            unsafe = 1; break;
         }
     }
-    return 0;
+    free(listing);
+    return unsafe;
+#else
+    int pools_checked = 0;
+    for (int i = 0; i < count; i++) {
+        const char *source = mounts[i].f_mntfromname;
+        if (!strcmp(mounts[i].f_fstypename, "zfs")) {
+            if (!pools_checked && bsd_active_zpool_unsafe(device)) return 1;
+            pools_checked = 1;
+            continue;
+        }
+        if (critical_mount_point(mounts[i].f_mntonname) &&
+            bsd_mount_relationship(device, source) != 0) return 1;
+    }
+    return bsd_target_has_swap(device);
+#endif
 #else
     (void)device;
     return 1;
@@ -2780,15 +3203,18 @@ static int unmount_device(const char *device) {
     if (run_program_quiet(args) != 0) return -1;
 #elif defined(__FreeBSD__) || defined(__DragonFly__) || defined(__OpenBSD__) || defined(__NetBSD__)
     ui_mount_stat_t *mounts = NULL;
-    int count = getmntinfo(&mounts, MNT_NOWAIT);
+    int count = getmntinfo(&mounts, UI_MOUNT_NOWAIT);
     if (count <= 0 || !mounts) return -1;
     /* Unmount deepest mount points first, retrying until none remain. */
     for (int pass = 0; pass < count; ++pass) {
         int best = -1;
         size_t len = 0;
         for (int i = 0; i < count; i++) {
-            if (!mounts[i].f_mntonname[0] ||
-                (!source_matches_whole_disk(device, mounts[i].f_mntfromname))) continue;
+            if (!mounts[i].f_mntonname[0]) continue;
+            int relationship = bsd_mount_relationship(device, mounts[i].f_mntfromname);
+            if (relationship < 0 && !strncmp(mounts[i].f_mntfromname, "/dev/", 5)) return -1;
+            if (relationship != 1) continue;
+            if (critical_mount_point(mounts[i].f_mntonname)) return -1;
             size_t sz = strlen(mounts[i].f_mntonname);
             if (sz > len) { len = sz; best = i; }
         }
@@ -2805,23 +3231,39 @@ static int unmount_device(const char *device) {
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__DragonFly__) || \
     defined(__OpenBSD__) || defined(__NetBSD__)
     ui_mount_stat_t *after = NULL;
-    int number = getmntinfo(&after, MNT_NOWAIT);
+    int number = getmntinfo(&after, UI_MOUNT_NOWAIT);
     if (number <= 0 || !after) return -1;
     for (int i = 0; i < number; ++i) {
+#if defined(__APPLE__)
         if (source_matches_whole_disk(device, after[i].f_mntfromname)) return -1;
+#else
+        if (bsd_mount_relationship(device, after[i].f_mntfromname) == 1) return -1;
+#endif
     }
     return 0;
 #endif
 }
 
-/* The decompressor pipe may return tiny partial chunks. Coalesce them into
- * sector-aligned device writes to avoid slow syscalls and BSD EINVAL errors. */
-static ssize_t read_chunk_full(int fd, unsigned char *buffer, size_t requested) {
+/* Coalesce partial reads (especially from decompressor pipes) into aligned
+ * chunks. Nonblocking pipes let cancellation interrupt a stalled reader. */
+static ssize_t read_chunk_full(int fd, unsigned char *buffer, size_t requested,
+                               size_t io_limit, write_context_t *ctx, const atomic_int *stop) {
     size_t got = 0;
     while (got < requested) {
-        if (signal_received || app.ctx.cancelled) { errno = ECANCELED; return -1; }
-        ssize_t n = read(fd, buffer + got, requested - got);
+        if (write_cancelled(ctx) || (stop && atomic_load(stop))) {
+            errno = ECANCELED;
+            return -1;
+        }
+        size_t amount = requested - got;
+        if (amount > io_limit) amount = io_limit;
+        ssize_t n = read(fd, buffer + got, amount);
         if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd ready = {fd, POLLIN, 0};
+            int rc = poll(&ready, 1, 100);
+            if (rc < 0 && errno != EINTR) return -1;
+            continue;
+        }
         if (n < 0) return -1;
         if (n == 0) break;
         got += (size_t)n;
@@ -2834,583 +3276,618 @@ static size_t round_up_sector(size_t value, size_t sector) {
     return ((value + sector - 1) / sector) * sector;
 }
 
-void *write_thread(void *arg) {
-    (void)arg;
+/* A bounded two-buffer reader overlaps image I/O/decompression with USB I/O.
+ * If an extra buffer or thread is unavailable, the same API reads synchronously. */
+typedef struct {
+    int fd;
+    size_t block_size;
+    write_context_t *ctx;
+    unsigned char *buffers[2];
+    ssize_t lengths[2];
+    int errors[2];
+    unsigned head, tail, ready;
+    int finished;
+    int active;
+    atomic_int stop;
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    pthread_cond_t changed;
+} read_ahead_t;
 
-    write_context_t *ctx = &app.ctx;
-    const char *image_path = app.image.path;
-    const char *device_path = app.selected_device->path;
+static void *read_ahead_worker(void *arg) {
+    read_ahead_t *reader = arg;
+    for (;;) {
+        pthread_mutex_lock(&reader->mutex);
+        while (reader->ready == 2 && !reader->stop)
+            pthread_cond_wait(&reader->changed, &reader->mutex);
+        if (reader->stop) { pthread_mutex_unlock(&reader->mutex); break; }
+        unsigned slot = reader->tail;
+        pthread_mutex_unlock(&reader->mutex);
 
-    int src_fd = -1, dst_fd = -1;
-    pid_t src_pid = -1;
-    const char *src_mode = "raw file";
-    unsigned char *buffer = NULL;
-    image_type_t image_type = app.image.type;
-    int compressed = is_compressed_image(image_type);
+        ssize_t n = read_chunk_full(reader->fd, reader->buffers[slot],
+                                    reader->block_size, reader->block_size, reader->ctx, &reader->stop);
+        int error = n < 0 ? errno : 0;
+        int finished = n < 0 || (size_t)n < reader->block_size;
+        pthread_mutex_lock(&reader->mutex);
+        reader->lengths[slot] = n;
+        reader->errors[slot] = error;
+        reader->tail = (slot + 1) % 2;
+        ++reader->ready;
+        reader->finished = finished;
+        pthread_cond_broadcast(&reader->changed);
+        pthread_mutex_unlock(&reader->mutex);
+        if (finished) break;
+    }
+    return NULL;
+}
 
-    /* Detection already ran before confirmation; never rescan a large ISO after the user says yes. */
-    /* Re-enumerate immediately before destructive work, including privileged
-     * helper invocations. A stale GTK row must not authorize a new disk. */
-    device_t currently_available[MAX_DEVICES];
-    int available_count = enumerate_devices(currently_available, MAX_DEVICES);
-    int target_still_present = 0;
-    for (int index = 0; index < available_count; ++index) {
-        if (strcmp(currently_available[index].path, device_path) == 0 &&
-            currently_available[index].size == app.selected_device->size &&
-            !currently_available[index].readonly) {
-            target_still_present = 1;
-            break;
+static void read_ahead_start(read_ahead_t *reader, int fd, unsigned char *primary,
+                             size_t block_size, size_t alignment, write_context_t *ctx) {
+    memset(reader, 0, sizeof(*reader));
+    atomic_init(&reader->stop, 0);
+    reader->fd = fd;
+    reader->block_size = block_size;
+    reader->ctx = ctx;
+    reader->buffers[0] = primary;
+    /* At tiny block sizes, thread coordination costs more than useful read-ahead. */
+    if (block_size < 64 * 1024 ||
+        posix_memalign((void **)&reader->buffers[1], alignment, block_size) != 0) return;
+    if (pthread_mutex_init(&reader->mutex, NULL) != 0) goto fallback;
+    if (pthread_cond_init(&reader->changed, NULL) != 0) {
+        pthread_mutex_destroy(&reader->mutex);
+        goto fallback;
+    }
+    if (pthread_create(&reader->thread, NULL, read_ahead_worker, reader) != 0) {
+        pthread_cond_destroy(&reader->changed);
+        pthread_mutex_destroy(&reader->mutex);
+        goto fallback;
+    }
+    reader->active = 1;
+    return;
+fallback:
+    free(reader->buffers[1]);
+    reader->buffers[1] = NULL;
+}
+
+/* The current slot remains reserved until read_ahead_release(). */
+static ssize_t read_ahead_next(read_ahead_t *reader, unsigned char **buffer) {
+    if (!reader->active) {
+        if (!reader->ready && !reader->finished) {
+            ssize_t n = read_chunk_full(reader->fd, reader->buffers[0], reader->block_size,
+                                        reader->block_size, reader->ctx, NULL);
+            reader->lengths[0] = n;
+            reader->errors[0] = n < 0 ? errno : 0;
+            reader->ready = 1;
+            reader->finished = n < 0 || (size_t)n < reader->block_size;
         }
+        if (!reader->ready) return 0;
+        *buffer = reader->buffers[0];
+        if (reader->lengths[0] < 0) errno = reader->errors[0];
+        return reader->lengths[0];
     }
-    if (!target_still_present) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR; ctx->error_code = EACCES;
-        snprintf(ctx->message, sizeof(ctx->message), "Target is no longer an approved, enumerated whole disk");
-        pthread_mutex_unlock(&app.mutex);
-        goto cleanup;
+    pthread_mutex_lock(&reader->mutex);
+    while (!reader->ready && !reader->finished)
+        pthread_cond_wait(&reader->changed, &reader->mutex);
+    ssize_t n = 0;
+    int error = 0;
+    if (reader->ready) {
+        *buffer = reader->buffers[reader->head];
+        n = reader->lengths[reader->head];
+        error = reader->errors[reader->head];
     }
+    pthread_mutex_unlock(&reader->mutex);
+    if (n < 0) errno = error;
+    return n;
+}
 
-    int is_windows = app.image.is_windows;
-    if (is_windows > 0) {
-        log_message("INFO", "Windows ISO detected (confidence: %d)", is_windows);
-        ctx->mode = WRITE_MODE_WINDOWS;
-    } else {
-        ctx->mode = WRITE_MODE_RAW;
+static void read_ahead_release(read_ahead_t *reader) {
+    if (!reader->active) { reader->ready = 0; return; }
+    pthread_mutex_lock(&reader->mutex);
+    --reader->ready;
+    reader->head = (reader->head + 1) % 2;
+    pthread_cond_signal(&reader->changed);
+    pthread_mutex_unlock(&reader->mutex);
+}
+
+static void read_ahead_stop(read_ahead_t *reader) {
+    if (!reader->active) return;
+    reader->stop = 1;
+    pthread_mutex_lock(&reader->mutex);
+    pthread_cond_broadcast(&reader->changed);
+    pthread_mutex_unlock(&reader->mutex);
+    pthread_join(reader->thread, NULL);
+    pthread_cond_destroy(&reader->changed);
+    pthread_mutex_destroy(&reader->mutex);
+    free(reader->buffers[1]);
+    reader->buffers[1] = NULL;
+    reader->active = 0;
+}
+
+static int write_chunk_full(int fd, const unsigned char *buffer, size_t length,
+                            size_t io_limit, write_context_t *ctx) {
+    size_t done = 0;
+    while (done < length) {
+        if (write_cancelled(ctx)) { errno = ECANCELED; return -1; }
+        size_t amount = length - done;
+        if (amount > io_limit) amount = io_limit;
+        ssize_t n = write(fd, buffer + done, amount);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -1;
+        if (n == 0) { errno = EIO; return -1; }
+        done += (size_t)n;
     }
+    return 0;
+}
 
-#if defined(__linux__)
-    if (target_has_critical_mount_linux(device_path)) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR;
-        ctx->error_code = EACCES;
-        snprintf(ctx->message, sizeof(ctx->message),
-                 "Refusing to write to a disk that appears to contain /, /home, or /boot");
-        pthread_mutex_unlock(&app.mutex);
-        log_message("ERROR", "SAFETY: Refusing to write to likely system disk %s", device_path);
-        goto cleanup;
-    }
-#endif
-
-#if !defined(__linux__)
-    if (target_has_critical_mount_portable(device_path)) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR; ctx->error_code = EACCES;
-        snprintf(ctx->message, sizeof(ctx->message), "Cannot safely verify target is not a system disk");
-        pthread_mutex_unlock(&app.mutex);
-        goto cleanup;
-    }
-#endif
-    if (ctx->mode == WRITE_MODE_WINDOWS) {
-#if defined(__linux__)
-        log_message("INFO", "Using Windows file-based installation mode");
-
-        if (geteuid() != 0) {
-            pthread_mutex_lock(&app.mutex);
-            ctx->state = STATE_ERROR;
-            ctx->error_code = EACCES;
-            snprintf(ctx->message, sizeof(ctx->message), "Root privileges required for Windows mode");
-            pthread_mutex_unlock(&app.mutex);
-            log_message("ERROR", "Root privileges required for Windows mode");
-            goto cleanup;
-        }
-
-        int ret = windows_usb_write(image_path, device_path, ctx);
-        if (ret != 0) {
-            pthread_mutex_lock(&app.mutex);
-            ctx->state = STATE_ERROR;
-            ctx->error_code = EIO;
-            if (ctx->message[0] == '\0') {
-                snprintf(ctx->message, sizeof(ctx->message), "Windows USB creation failed");
-            }
-            pthread_mutex_unlock(&app.mutex);
-            log_message("ERROR", "Windows USB creation failed");
-        }
-
-        goto cleanup;
+/* Raw character disks need their native cache-flush ioctl on several Unixes.
+ * fsync() is the fallback for block devices and drivers without that ioctl. */
+static int flush_disk(int fd) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -1;
+    if (S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode)) {
+        int rc = -1;
+#if defined(__APPLE__) && defined(DKIOCSYNCHRONIZECACHE)
+        do { rc = ioctl(fd, DKIOCSYNCHRONIZECACHE); } while (rc < 0 && errno == EINTR);
+#elif defined(DIOCGFLUSH)
+        do { rc = ioctl(fd, DIOCGFLUSH); } while (rc < 0 && errno == EINTR);
+#elif defined(DIOCCACHESYNC)
+        int force = 0;
+        do { rc = ioctl(fd, DIOCCACHESYNC, &force); } while (rc < 0 && errno == EINTR);
 #else
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR;
-        ctx->error_code = ENOTSUP;
-        snprintf(ctx->message, sizeof(ctx->message), "Windows mode not supported on this platform");
-        pthread_mutex_unlock(&app.mutex);
-        goto cleanup;
+        errno = ENOTSUP;
 #endif
+        if (rc == 0) return 0;
+        if (errno != ENOTTY && errno != EINVAL && errno != ENOTSUP &&
+            errno != EOPNOTSUPP && errno != ENOSYS) return -1;
     }
+    int rc;
+    do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+    return rc;
+}
 
-    pthread_mutex_lock(&app.mutex);
-    ctx->state = STATE_PREPARING;
-    snprintf(ctx->message, sizeof(ctx->message), "Preparing...");
-    pthread_mutex_unlock(&app.mutex);
-
-    log_message("INFO", "Starting write: %s -> %s", image_path, device_path);
-    
-    if (ctx->block_size < MIN_BLOCK_SIZE || ctx->block_size > MAX_BLOCK_SIZE) {
-        ctx->state = STATE_ERROR; ctx->error_code = EINVAL;
-        snprintf(ctx->message, sizeof(ctx->message), "Invalid I/O block size");
-        goto cleanup;
-    }
-    uint32_t sector = app.selected_device->sector_size;
-    if (sector < 512 || sector > 65536 || (sector & (sector - 1)) != 0)
-        sector = get_device_sector_size(device_path);
-    if (sector < 512 || sector > 65536 || (sector & (sector - 1)) != 0) {
-        ctx->state = STATE_ERROR; ctx->error_code = EINVAL;
-        snprintf(ctx->message, sizeof(ctx->message), "Unsupported sector size");
-        goto cleanup;
-    }
-    if (ctx->block_size < sector || ctx->block_size % sector != 0) {
-        ctx->block_size = (ctx->block_size / sector) * sector;
-        if (!ctx->block_size) ctx->block_size = sector;
-    }
-    /* Raw character-device I/O on BSD/macOS may also require an aligned
-     * user buffer, not just an aligned byte count. */
-    if (posix_memalign((void **)&buffer, (size_t)sector, ctx->block_size) != 0)
-        buffer = NULL;
-    if (!buffer) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR;
-        ctx->error_code = ENOMEM;
-        snprintf(ctx->message, sizeof(ctx->message), "Memory allocation failed");
-        pthread_mutex_unlock(&app.mutex);
-        goto cleanup;
-    }
-    
-    pthread_mutex_lock(&app.mutex);
-    ctx->state = STATE_UNMOUNTING;
-    snprintf(ctx->message, sizeof(ctx->message), "Unmounting device...");
-    pthread_mutex_unlock(&app.mutex);
-    
-#if defined(__linux__)
-    if (unmount_device_linux_deep(device_path) != 0) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR;
-        ctx->error_code = EBUSY;
-        snprintf(ctx->message, sizeof(ctx->message), "Could not unmount target device (busy)");
-        pthread_mutex_unlock(&app.mutex);
-        goto cleanup;
-    }
+static size_t device_io_limit(int fd, size_t block_size, size_t sector, int reading) {
+#if defined(__APPLE__)
+    uint64_t limit = 0;
+    unsigned long request = reading ? DKIOCGETMAXBYTECOUNTREAD : DKIOCGETMAXBYTECOUNTWRITE;
+    if (ioctl(fd, request, &limit) == 0 && limit >= sector && limit < block_size)
+        return (size_t)(limit / sector) * sector;
 #else
-    if (unmount_device(device_path) != 0) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR; ctx->error_code = EBUSY;
-        snprintf(ctx->message, sizeof(ctx->message), "Cannot safely unmount target");
-        pthread_mutex_unlock(&app.mutex);
-        goto cleanup;
-    }
+    (void)fd; (void)sector; (void)reading;
 #endif
-    
-    src_fd = open_image_reader(image_path, image_type, &src_pid, &src_mode);
-    if (src_fd < 0) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR;
-        ctx->error_code = errno;
-        snprintf(ctx->message, sizeof(ctx->message), "Failed to open image reader: %s", strerror(errno));
-        pthread_mutex_unlock(&app.mutex);
-        log_message("ERROR", "Failed to open image reader: %s", strerror(errno));
-        goto cleanup;
-    }
-    log_message("INFO", "Image read mode: %s", src_mode);
-#if defined(POSIX_FADV_SEQUENTIAL)
-    (void)posix_fadvise(src_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-#endif
-    
-    /*
-     * Do buffered sequential I/O and issue an explicit flush at the end. O_SYNC makes
-     * every write wait for stable storage and can reduce USB throughput catastrophically.
-     */
-    int flags = O_WRONLY;
-#ifdef O_CLOEXEC
-    flags |= O_CLOEXEC;
-#endif
-#if defined(__linux__)
-    flags |= O_EXCL; /* Disallow writing any block device held open/mounted elsewhere. */
-#endif
-    dst_fd = open(device_path, flags | O_NOFOLLOW);
-    
-    if (dst_fd < 0) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR;
-        ctx->error_code = errno;
-        snprintf(ctx->message, sizeof(ctx->message), "Failed to open device: %s", strerror(errno));
-        pthread_mutex_unlock(&app.mutex);
-        write_status_snapshot(ctx);
-        log_message("ERROR", "Failed to open device: %s", strerror(errno));
-        goto cleanup;
-    }
-    
-    /* A swapped target path must not redirect writes between confirmation and open. */
-    struct stat opened_target;
-    if (fstat(dst_fd, &opened_target) != 0 ||
-        !(S_ISBLK(opened_target.st_mode) || S_ISCHR(opened_target.st_mode)) ||
-        (app.selected_device->size && get_device_size(device_path) != app.selected_device->size)) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR; ctx->error_code = EACCES;
-        snprintf(ctx->message, sizeof(ctx->message), "Target changed or is not a disk");
-        pthread_mutex_unlock(&app.mutex);
-        goto cleanup;
-    }
-#if defined(__linux__)
-    if (target_has_critical_mount_linux(device_path)) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR; ctx->error_code = EACCES;
-        snprintf(ctx->message, sizeof(ctx->message), "Target became an active system disk");
-        pthread_mutex_unlock(&app.mutex);
-        goto cleanup;
-    }
-#endif
+    return block_size;
+}
+
+static void start_transfer_progress(write_context_t *ctx, write_state_t state) {
     pthread_mutex_lock(&app.mutex);
-    ctx->state = STATE_WRITING;
+    ctx->state = state;
     ctx->start_time = time(NULL);
+    ctx->progress = 0;
+    ctx->speed = 0;
+    ctx->eta = 0;
 #ifdef CLOCK_MONOTONIC
     clock_gettime(CLOCK_MONOTONIC, &ctx->mono_start);
     ctx->mono_last_status = ctx->mono_start;
 #endif
-    ctx->bytes_written = 0;
+    snprintf(ctx->message, sizeof(ctx->message), "%s",
+             state == STATE_VERIFYING ? "Verifying written data..." : "Writing image...");
     pthread_mutex_unlock(&app.mutex);
     write_status_snapshot(ctx);
-    
-    log_message("INFO", "Writing %" PRIu64 " bytes", ctx->bytes_total);
-    
-    while (!ctx->cancelled && !signal_received) {
-        ssize_t bytes_read = read_chunk_full(src_fd, buffer, ctx->block_size);
-        
-        if (bytes_read < 0) {
-            if (errno == EINTR && !signal_received && !ctx->cancelled) continue;
-            if (errno == ECANCELED || signal_received || ctx->cancelled) {
-                pthread_mutex_lock(&app.mutex);
-                ctx->state = STATE_CANCELLED;
-                snprintf(ctx->message, sizeof(ctx->message), "Cancelled by user");
-                pthread_mutex_unlock(&app.mutex);
-                goto cleanup;
-            }
-            pthread_mutex_lock(&app.mutex);
-            ctx->state = STATE_ERROR;
-            ctx->error_code = errno;
-            snprintf(ctx->message, sizeof(ctx->message), "Read error: %s", strerror(errno));
-            pthread_mutex_unlock(&app.mutex);
-            write_status_snapshot(ctx);
-            log_message("ERROR", "Read error: %s", strerror(errno));
-            goto cleanup;
-        }
-        
-        if (bytes_read == 0) break;
-        uint64_t capacity = app.selected_device->size;
-        size_t padded = round_up_sector((size_t)bytes_read, (size_t)sector);
-        if (!padded || padded > ctx->block_size || capacity == 0 ||
-            ctx->bytes_written > capacity || (uint64_t)padded > capacity - ctx->bytes_written) {
-            pthread_mutex_lock(&app.mutex);
-            ctx->state = STATE_ERROR; ctx->error_code = ENOSPC;
-            snprintf(ctx->message, sizeof(ctx->message), "Image exceeds target capacity");
-            pthread_mutex_unlock(&app.mutex);
-            goto cleanup;
-        }
-        if (padded > (size_t)bytes_read)
-            memset(buffer + bytes_read, 0, padded - (size_t)bytes_read);
-        ssize_t total_written = 0;
-        while ((size_t)total_written < padded && !ctx->cancelled && !signal_received) {
-            ssize_t written = write(dst_fd, buffer + total_written,
-                                    padded - (size_t)total_written);
-            
-            if (written <= 0) {
-                if (written < 0 && errno == EINTR && !ctx->cancelled && !signal_received) continue;
-                if (written == 0) errno = EIO;
-                pthread_mutex_lock(&app.mutex);
-                ctx->state = STATE_ERROR;
-                ctx->error_code = errno;
-                snprintf(ctx->message, sizeof(ctx->message), "Write error: %s", strerror(errno));
-                pthread_mutex_unlock(&app.mutex);
-                write_status_snapshot(ctx);
-                log_message("ERROR", "Write error: %s", strerror(errno));
-                goto cleanup;
-            }
-            
-            total_written += written;
-        }
-        if ((size_t)total_written != padded) {
-            pthread_mutex_lock(&app.mutex);
-            ctx->state = STATE_CANCELLED;
-            snprintf(ctx->message, sizeof(ctx->message), "Cancelled during write");
-            pthread_mutex_unlock(&app.mutex);
-            goto cleanup;
-        }
-        pthread_mutex_lock(&app.mutex);
-        ctx->bytes_written += (uint64_t)bytes_read;
-        if (!compressed && ctx->bytes_total > 0) {
-            ctx->progress = (double)ctx->bytes_written / (double)ctx->bytes_total * 100.0;
-        }
-        
-        double elapsed = 0.0;
+}
+
+static void report_transfer_progress(write_context_t *ctx, uint64_t done, int verifying, int force) {
+    double elapsed = difftime(time(NULL), ctx->start_time);
 #ifdef CLOCK_MONOTONIC
-        struct timespec mono_now;
-        if (clock_gettime(CLOCK_MONOTONIC, &mono_now) == 0)
-            elapsed = monotonic_elapsed(&ctx->mono_start, &mono_now);
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        if (!force && monotonic_elapsed(&ctx->mono_last_status, &now) < STATUS_UPDATE_NS / 1e9)
+            return;
+        ctx->mono_last_status = now;
+        elapsed = monotonic_elapsed(&ctx->mono_start, &now);
+    }
+#endif
+    pthread_mutex_lock(&app.mutex);
+    if (!verifying) ctx->bytes_written = done;
+    if (ctx->bytes_total) {
+        ctx->progress = 100.0 * (double)done / (double)ctx->bytes_total;
+        if (ctx->progress > 100) ctx->progress = 100;
+    }
+    if (elapsed > 0.001) {
+        ctx->speed = (double)done / elapsed;
+        ctx->eta = ctx->speed > 0 && done < ctx->bytes_total ?
+                   (time_t)((double)(ctx->bytes_total - done) / ctx->speed) : 0;
+    }
+    char done_text[32], total_text[32];
+    format_size(done, done_text, sizeof(done_text));
+    if (ctx->bytes_total) {
+        format_size(ctx->bytes_total, total_text, sizeof(total_text));
+        snprintf(ctx->message, sizeof(ctx->message), "%s: %s / %s",
+                 verifying ? "Verifying" : ctx->mode == WRITE_MODE_WINDOWS ? "Copying files" : "Writing",
+                 done_text, total_text);
+    } else {
+        snprintf(ctx->message, sizeof(ctx->message), "Writing decompressed: %s", done_text);
+    }
+    pthread_mutex_unlock(&app.mutex);
+    write_status_snapshot(ctx);
+}
+
+/* Write or byte-verify the source stream, including the zero padding required
+ * by the target's logical sectors. Byte counts exclude the final padding. */
+static int transfer_chunks(read_ahead_t *reader, int disk_fd, uint64_t capacity,
+                           size_t sector, size_t io_limit, unsigned char *compare,
+                           uint64_t expected, uint64_t *done) {
+    write_context_t *ctx = reader->ctx;
+    int verifying = compare != NULL;
+    int result = -1;
+    *done = 0;
+    for (;;) {
+        unsigned char *buffer = NULL;
+        if (write_cancelled(ctx)) { errno = ECANCELED; break; }
+        ssize_t n = read_ahead_next(reader, &buffer);
+        if (n < 0) break;
+        if (n == 0) {
+            if (!*done || (expected && *done != expected)) errno = EIO;
+            else result = 0;
+            break;
+        }
+        size_t padded = round_up_sector((size_t)n, sector);
+        if (!padded || padded > reader->block_size || *done > capacity ||
+            (uint64_t)padded > capacity - *done) { errno = ENOSPC; break; }
+        if (expected && (*done > expected || (uint64_t)n > expected - *done)) {
+            errno = EIO; break;
+        }
+        if (padded > (size_t)n) memset(buffer + n, 0, padded - (size_t)n);
+        if (verifying) {
+            ssize_t disk_read = read_chunk_full(disk_fd, compare, padded, io_limit, ctx, NULL);
+            if (disk_read < 0) break;
+            if ((size_t)disk_read != padded || memcmp(buffer, compare, padded) != 0) {
+                log_message("ERROR", "Verification mismatch at offset %" PRIu64, *done);
+                errno = EIO; break;
+            }
+        } else if (write_chunk_full(disk_fd, buffer, padded, io_limit, ctx) != 0) {
+            break;
+        }
+        uint64_t previous = *done;
+        *done += (uint64_t)n;
+        read_ahead_release(reader);
+        if (!verifying && ctx->sync_writes &&
+            *done / (256ULL * 1024 * 1024) != previous / (256ULL * 1024 * 1024) &&
+            flush_disk(disk_fd) != 0) break;
+        report_transfer_progress(ctx, *done, verifying, 0);
+    }
+    int saved = errno;
+    report_transfer_progress(ctx, *done, verifying, 1);
+    errno = saved;
+    return result;
+}
+
+static int same_source(const struct stat *a, const struct stat *b) {
+    if (!S_ISREG(b->st_mode) || a->st_dev != b->st_dev || a->st_ino != b->st_ino ||
+        a->st_size != b->st_size || a->st_mtime != b->st_mtime || a->st_ctime != b->st_ctime)
+        return 0;
+#if defined(__APPLE__)
+    return a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec &&
+           a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec;
+#elif defined(__linux__)
+    return a->st_mtim.tv_nsec == b->st_mtim.tv_nsec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 #else
-        elapsed = difftime(time(NULL), ctx->start_time);
+    return 1;
 #endif
-        if (elapsed > 0.001) {
-            ctx->speed = (double)ctx->bytes_written / elapsed;
-            if (!compressed && ctx->bytes_total >= ctx->bytes_written && ctx->speed > 0.0) {
-                uint64_t remaining = ctx->bytes_total - ctx->bytes_written;
-                ctx->eta = (time_t)((double)remaining / ctx->speed);
-            } else {
-                ctx->eta = 0;
-            }
-        }
-        
-        char size_buf[32], total_buf[32];
-        format_size(ctx->bytes_written, size_buf, sizeof(size_buf));
-        format_size(ctx->bytes_total, total_buf, sizeof(total_buf));
-        if (compressed) {
-            snprintf(ctx->message, sizeof(ctx->message), "Writing decompressed: %s", size_buf);
-        } else {
-            snprintf(ctx->message, sizeof(ctx->message), "Writing: %s / %s", size_buf, total_buf);
-        }
-        pthread_mutex_unlock(&app.mutex);
-        if (ctx->sync_writes && (ctx->bytes_written / (256ULL * 1024ULL * 1024ULL)) !=
-                                ((ctx->bytes_written - (uint64_t)bytes_read) / (256ULL * 1024ULL * 1024ULL))) {
-            if (fdatasync(dst_fd) != 0) {
-                int saved_errno = errno;
-                pthread_mutex_lock(&app.mutex);
-                ctx->state = STATE_ERROR; ctx->error_code = saved_errno;
-                snprintf(ctx->message, sizeof(ctx->message), "Periodic flush failed: %s", strerror(saved_errno));
-                pthread_mutex_unlock(&app.mutex);
-                goto cleanup;
-            }
-        }
-        write_status_snapshot_throttled(ctx, 0);
-    }
+}
 
-    if (ctx->cancelled || signal_received) {
-        if (src_fd >= 0) close(src_fd);
-        if (src_pid > 0) {
-            kill(src_pid, SIGTERM);
-            int status = 0;
-            while (waitpid(src_pid, &status, 0) < 0 && errno == EINTR) {}
+static void source_identity(const struct stat *st, char *out, size_t len) {
+    long mtime_ns = 0, ctime_ns = 0;
+#if defined(__APPLE__)
+    mtime_ns = st->st_mtimespec.tv_nsec;
+    ctime_ns = st->st_ctimespec.tv_nsec;
+#elif defined(__linux__)
+    mtime_ns = st->st_mtim.tv_nsec;
+    ctime_ns = st->st_ctim.tv_nsec;
+#endif
+    snprintf(out, len, "%" PRIu64 ":%" PRIu64 ":%" PRIu64 ":%" PRIdMAX ":%ld:%" PRIdMAX ":%ld",
+             (uint64_t)st->st_dev, (uint64_t)st->st_ino, (uint64_t)st->st_size,
+             (intmax_t)st->st_mtime, mtime_ns, (intmax_t)st->st_ctime, ctime_ns);
+}
+
+static int target_is_unsafe(const char *device) {
+#if defined(__linux__)
+    return target_has_critical_mount_linux(device);
+#else
+    return target_has_critical_mount_portable(device);
+#endif
+}
+
+static int source_is_on_target(int image_fd, const char *device) {
+#if defined(__linux__)
+    struct stat st;
+    if (fstat(image_fd, &st) != 0) return 1;
+    return linux_target_contains_dev(device, st.st_dev) != 0;
+#elif defined(__NetBSD__)
+    struct statvfs fs;
+    if (fstatvfs(image_fd, &fs) != 0) return 1;
+    if (!strcmp(fs.f_fstypename, "zfs")) return bsd_active_zpool_unsafe(device);
+    return !strncmp(fs.f_mntfromname, "/dev/", 5) &&
+           bsd_mount_relationship(device, fs.f_mntfromname) != 0;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__DragonFly__) || defined(__OpenBSD__)
+    struct statfs fs;
+    if (fstatfs(image_fd, &fs) != 0) return 1;
+    if (source_matches_whole_disk(device, fs.f_mntfromname)) return 1;
+#if defined(__APPLE__)
+    if (!strncmp(fs.f_mntfromname, "/dev/disk", 9)) {
+        char *listing = malloc(256 * 1024);
+        if (!listing) return 1;
+        const char *args[] = {"diskutil", "list", NULL};
+        int unsafe = run_cmdv_capture(args, listing, 256 * 1024) != 0 ||
+                     macos_mount_relationship(listing, device, fs.f_mntfromname) != 0;
+        free(listing);
+        return unsafe;
+    }
+#else
+    if (!strcmp(fs.f_fstypename, "zfs")) return bsd_active_zpool_unsafe(device);
+    if (!strncmp(fs.f_mntfromname, "/dev/", 5))
+        return bsd_mount_relationship(device, fs.f_mntfromname) != 0;
+#endif
+    return 0;
+#else
+    (void)image_fd; (void)device;
+    return 1;
+#endif
+}
+
+static int target_matches_fd(int fd, const device_t *expected, uint32_t sector) {
+    struct stat st;
+    uint64_t capacity;
+    uint32_t actual_sector;
+    if (fstat(fd, &st) != 0 || !(S_ISBLK(st.st_mode) || S_ISCHR(st.st_mode)) ||
+        (uint64_t)st.st_ino != expected->node_inode ||
+        (uint64_t)st.st_rdev != expected->node_rdev ||
+        get_disk_geometry(fd, &capacity, &actual_sector) != 0 ||
+        capacity != expected->size || actual_sector != sector) return 0;
+#if defined(__linux__) && defined(BLKGETDISKSEQ)
+    uint64_t sequence;
+    if (expected->disk_sequence && ioctl(fd, BLKGETDISKSEQ, &sequence) == 0 &&
+        sequence != expected->disk_sequence) return 0;
+#endif
+#if defined(__APPLE__)
+    uint32_t writable = 0;
+    if (ioctl(fd, DKIOCISWRITABLE, &writable) == 0 && !writable) return 0;
+#endif
+    return 1;
+}
+
+void *write_thread(void *arg) {
+    (void)arg;
+    write_context_t *ctx = &app.ctx;
+    const device_t *target = app.selected_device;
+    const char *device_path = target->path;
+    const char *image_path = app.image.path;
+    int image_fd = -1, src_fd = -1, dst_fd = -1;
+    pid_t src_pid = -1;
+    const char *src_mode = "raw file";
+    unsigned char *buffer = NULL, *compare = NULL;
+    read_ahead_t reader = {0};
+    uint64_t written = 0;
+    int needs_flush = 0;
+
+    set_write_status(ctx, STATE_PREPARING, 0, "Checking image and target...");
+    if (write_cancelled(ctx)) goto cleanup;
+
+    /* Device arrays are large enough to overflow a default macOS pthread stack. */
+    device_t *available = calloc(MAX_DEVICES, sizeof(*available));
+    if (!available) { set_write_error(ctx, ENOMEM, "Unable to check target"); goto cleanup; }
+    int count = enumerate_devices(available, MAX_DEVICES);
+    int present = 0;
+    for (int i = 0; i < count; ++i) {
+        if (same_device(target, &available[i]) && !available[i].readonly) {
+            present = 1; break;
         }
-        src_fd = -1;
-        src_pid = -1;
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_CANCELLED;
-        snprintf(ctx->message, sizeof(ctx->message), "Cancelled by user");
-        pthread_mutex_unlock(&app.mutex);
-        write_status_snapshot(ctx);
-        log_message("INFO", "Write cancelled by user");
+    }
+    free(available);
+    if (!present) {
+        set_write_error(ctx, ENODEV, "The selected whole disk changed or is no longer available");
+        goto cleanup;
+    }
+    if (target_is_unsafe(device_path)) {
+        set_write_error(ctx, EACCES, "Cannot safely prove the target is not a system disk");
+        goto cleanup;
+    }
+    image_fd = open(image_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    struct stat source_stat;
+    if (image_fd < 0 || fstat(image_fd, &source_stat) != 0 ||
+        !same_source(&app.image.source_stat, &source_stat)) {
+        set_write_error(ctx, EIO, "The source image changed after inspection");
+        goto cleanup;
+    }
+    if (source_is_on_target(image_fd, device_path)) {
+        set_write_error(ctx, EBUSY, "The source image may be stored on the target disk");
+        goto cleanup;
+    }
+    if (write_cancelled(ctx)) goto cleanup;
+
+    if (ctx->mode == WRITE_MODE_WINDOWS) {
+#if defined(__linux__)
+        if (geteuid() != 0) set_write_error(ctx, EACCES, "Root privileges required for Windows mode");
+        else {
+            /* losetup opens this retained file, even if the selected path is renamed. */
+            char retained_path[64];
+            snprintf(retained_path, sizeof(retained_path), "/proc/%ld/fd/%d", (long)getpid(), image_fd);
+            if (windows_usb_write(retained_path, device_path, ctx) != 0 &&
+                ctx->state != STATE_ERROR && ctx->state != STATE_CANCELLED)
+                set_write_error(ctx, EIO, "Windows USB creation failed");
+        }
+#else
+        set_write_error(ctx, ENOTSUP, "Windows installer mode requires Linux");
+#endif
         goto cleanup;
     }
 
-    if (close_image_reader(src_fd, src_pid, src_mode) != 0) {
-        src_fd = -1;
-        src_pid = -1;
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR;
-        ctx->error_code = EIO;
-        snprintf(ctx->message, sizeof(ctx->message), "Image decompression/read failed");
-        pthread_mutex_unlock(&app.mutex);
-        write_status_snapshot(ctx);
+    uint32_t sector = target->sector_size;
+    if (sector < 512 || sector > 65536 || (sector & (sector - 1)) != 0 ||
+        ctx->block_size < MIN_BLOCK_SIZE || ctx->block_size > MAX_BLOCK_SIZE) {
+        set_write_error(ctx, EINVAL, "Unsupported I/O or sector size");
         goto cleanup;
     }
-    src_fd = -1;
-    src_pid = -1;
-    if (!compressed && ctx->bytes_written != ctx->bytes_total) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR; ctx->error_code = EIO;
-        snprintf(ctx->message, sizeof(ctx->message), "Source image changed size while writing");
-        pthread_mutex_unlock(&app.mutex);
+    size_t block_size = ctx->block_size / sector * sector;
+    if (!block_size) block_size = sector;
+    size_t alignment = sector > 4096 ? sector : 4096;
+    if (posix_memalign((void **)&buffer, alignment, block_size) != 0 ||
+        (ctx->verify && posix_memalign((void **)&compare, alignment, block_size) != 0)) {
+        set_write_error(ctx, ENOMEM, "Cannot allocate aligned I/O buffers");
+        goto cleanup;
+    }
+    uint64_t expected = app.image.compressed ? 0 : app.image.size;
+    if (expected > target->size) {
+        set_write_error(ctx, ENOSPC, "Image is larger than target");
+        goto cleanup;
+    }
+    src_fd = open_image_reader(image_fd, app.image.type, &src_pid, &src_mode);
+    if (src_fd < 0) {
+        set_write_error(ctx, errno, "Cannot open image reader (check the decompressor)");
+        goto cleanup;
+    }
+#if defined(POSIX_FADV_SEQUENTIAL)
+    if (!app.image.compressed) (void)posix_fadvise(src_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+#if defined(__APPLE__) && defined(F_RDAHEAD)
+    if (!app.image.compressed) (void)fcntl(src_fd, F_RDAHEAD, 1);
+#endif
+    read_ahead_start(&reader, src_fd, buffer, block_size, alignment, ctx);
+    unsigned char *first = NULL;
+    ssize_t initial = read_ahead_next(&reader, &first);
+    if (initial <= 0) {
+        set_write_error(ctx, initial < 0 ? errno : EIO, "Image is unreadable or decompresses to an empty stream");
+        goto cleanup;
+    }
+    if ((uint64_t)round_up_sector((size_t)initial, sector) > target->size) {
+        set_write_error(ctx, ENOSPC, "Image exceeds target capacity");
+        goto cleanup;
+    }
+    if (write_cancelled(ctx)) goto cleanup;
+
+    set_write_status(ctx, STATE_UNMOUNTING, 0, "Unmounting target...");
+#if defined(__linux__)
+    int unmounted = unmount_device_linux_deep(device_path);
+#else
+    int unmounted = unmount_device(device_path);
+#endif
+    if (unmounted != 0) {
+        set_write_error(ctx, EBUSY, "Could not safely unmount target");
+        goto cleanup;
+    }
+    if (write_cancelled(ctx)) goto cleanup;
+
+    int flags = (ctx->verify ? O_RDWR : O_WRONLY) | O_CLOEXEC | O_NOFOLLOW;
+#if defined(__linux__)
+    flags |= O_EXCL;
+#endif
+    dst_fd = open(device_path, flags);
+    if (dst_fd < 0) {
+        set_write_error(ctx, errno, "Cannot open target disk");
+        goto cleanup;
+    }
+    if (!target_matches_fd(dst_fd, target, sector) || target_is_unsafe(device_path)) {
+        set_write_error(ctx, EACCES, "Target changed or became active");
+        goto cleanup;
+    }
+
+    start_transfer_progress(ctx, STATE_WRITING);
+    needs_flush = 1;
+    size_t write_limit = device_io_limit(dst_fd, block_size, sector, 0);
+    if (transfer_chunks(&reader, dst_fd, target->size, sector, write_limit, NULL,
+                        expected, &written) != 0) {
+        set_write_error(ctx, errno, "Image write failed");
+        goto cleanup;
+    }
+    read_ahead_stop(&reader);
+    int close_result = close_image_reader(src_fd, src_pid, src_mode);
+    src_fd = -1; src_pid = -1;
+    if (close_result != 0) {
+        set_write_error(ctx, EIO, "Image decompression failed");
+        goto cleanup;
+    }
+    if (fstat(image_fd, &source_stat) != 0 || !same_source(&app.image.source_stat, &source_stat)) {
+        set_write_error(ctx, EIO, "Source image changed during the write");
         goto cleanup;
     }
     pthread_mutex_lock(&app.mutex);
-    ctx->state = STATE_SYNCING;
-    snprintf(ctx->message, sizeof(ctx->message), "Syncing to disk...");
+    ctx->bytes_total = written;
+    ctx->speed = 0; ctx->eta = 0;
     pthread_mutex_unlock(&app.mutex);
-    write_status_snapshot(ctx);
-    
-    log_message("INFO", "Syncing data to disk");
-    
-    if (fsync(dst_fd) != 0) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_ERROR; ctx->error_code = errno;
-        snprintf(ctx->message, sizeof(ctx->message), "Final device flush failed: %s", strerror(errno));
-        pthread_mutex_unlock(&app.mutex);
+    set_write_status(ctx, STATE_SYNCING, 100.0, "Flushing data to the device...");
+    if (flush_disk(dst_fd) != 0) {
+        set_write_error(ctx, errno, "Final device flush failed");
         goto cleanup;
     }
-    
-#if defined(__APPLE__) && defined(F_FULLFSYNC)
-    if (fcntl(dst_fd, F_FULLFSYNC) != 0)
-        log_message("WARNING", "Full hardware flush not available: %s", strerror(errno));
+    needs_flush = 0;
+    if (write_cancelled(ctx)) goto cleanup;
+
+    if (ctx->verify) {
+        /* Keep the same device descriptor/exclusive handle, avoiding a remount
+         * or device-path reuse between writing and verification. */
+#if defined(POSIX_FADV_DONTNEED)
+        (void)posix_fadvise(dst_fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
-    
-    if (ctx->verify && !ctx->cancelled) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_VERIFYING;
-        snprintf(ctx->message, sizeof(ctx->message), "Verifying...");
-        pthread_mutex_unlock(&app.mutex);
-        write_status_snapshot(ctx);
-        
-        log_message("INFO", "Verifying written data");
-        
-        if (close(dst_fd) != 0) {
-            pthread_mutex_lock(&app.mutex);
-            ctx->state = STATE_ERROR; ctx->error_code = EIO;
-            snprintf(ctx->message, sizeof(ctx->message), "Failed to close written device before verification");
-            pthread_mutex_unlock(&app.mutex);
-            dst_fd = -1;
+#if defined(__linux__) && defined(BLKFLSBUF)
+        /* Invalidate the cache of the exclusively opened, flushed target so
+         * read-back verification prefers actual device reads. */
+        (void)ioctl(dst_fd, BLKFLSBUF);
+#endif
+        if (lseek(dst_fd, 0, SEEK_SET) < 0) {
+            set_write_error(ctx, errno, "Cannot seek target for verification");
             goto cleanup;
         }
-        dst_fd = -1;
-
-        src_fd = open_image_reader(image_path, image_type, &src_pid, &src_mode);
+        src_fd = open_image_reader(image_fd, app.image.type, &src_pid, &src_mode);
         if (src_fd < 0) {
-            pthread_mutex_lock(&app.mutex);
-            ctx->state = STATE_ERROR;
-            ctx->error_code = errno;
-            snprintf(ctx->message, sizeof(ctx->message), "Failed to reopen image for verification");
-            pthread_mutex_unlock(&app.mutex);
-            write_status_snapshot(ctx);
+            set_write_error(ctx, errno, "Cannot reopen source stream for verification");
             goto cleanup;
         }
-        
-        dst_fd = open(device_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        if (dst_fd < 0) {
-            pthread_mutex_lock(&app.mutex);
-            ctx->state = STATE_ERROR;
-            ctx->error_code = errno;
-            snprintf(ctx->message, sizeof(ctx->message), "Failed to reopen device for verification");
-            pthread_mutex_unlock(&app.mutex);
-            write_status_snapshot(ctx);
+        start_transfer_progress(ctx, STATE_VERIFYING);
+        read_ahead_start(&reader, src_fd, buffer, block_size, alignment, ctx);
+        uint64_t verified;
+        size_t read_limit = device_io_limit(dst_fd, block_size, sector, 1);
+        if (transfer_chunks(&reader, dst_fd, target->size, sector, read_limit, compare,
+                            written, &verified) != 0) {
+            set_write_error(ctx, errno, "Verification failed");
             goto cleanup;
         }
-        
-        unsigned char *verify_buffer = NULL;
-        if (posix_memalign((void **)&verify_buffer, (size_t)sector, ctx->block_size) != 0)
-            verify_buffer = NULL;
-        if (!verify_buffer) {
-            pthread_mutex_lock(&app.mutex);
-            ctx->state = STATE_ERROR;
-            ctx->error_code = ENOMEM;
-            snprintf(ctx->message, sizeof(ctx->message), "Memory allocation failed");
-            pthread_mutex_unlock(&app.mutex);
-            write_status_snapshot(ctx);
+        read_ahead_stop(&reader);
+        close_result = close_image_reader(src_fd, src_pid, src_mode);
+        src_fd = -1; src_pid = -1;
+        if (close_result != 0 || fstat(image_fd, &source_stat) != 0 ||
+            !same_source(&app.image.source_stat, &source_stat)) {
+            set_write_error(ctx, EIO, "Source stream changed or failed during verification");
             goto cleanup;
         }
-        
-        uint64_t verified = 0;
-        int verify_failed = 0;
-        
-        while (!ctx->cancelled && !signal_received && !verify_failed) {
-            ssize_t src_read = read_chunk_full(src_fd, buffer, ctx->block_size);
-            if (src_read < 0) {
-                if (errno == EINTR) continue;
-                verify_failed = 1;
-                break;
-            }
-            if (src_read == 0) break;
-            
-            size_t aligned = round_up_sector((size_t)src_read, (size_t)sector);
-            if (!aligned || aligned > ctx->block_size) { verify_failed = 1; break; }
-            if (aligned > (size_t)src_read) memset(buffer + src_read, 0, aligned - (size_t)src_read);
-            size_t got = 0;
-            while (got < aligned) {
-                ssize_t n = read(dst_fd, verify_buffer + got, aligned - got);
-                if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) break;
-                got += (size_t)n;
-            }
-            if (got != aligned) { verify_failed = 1; break; }
-            
-            if (memcmp(buffer, verify_buffer, aligned) != 0) {
-                verify_failed = 1;
-                break;
-            }
-            
-            verified += (uint64_t)src_read;
-            
-            pthread_mutex_lock(&app.mutex);
-            if (compressed) {
-                ctx->progress = 0.0;
-                char verified_buf[32];
-                format_size(verified, verified_buf, sizeof(verified_buf));
-                snprintf(ctx->message, sizeof(ctx->message), "Verifying decompressed: %s", verified_buf);
-            } else if (ctx->bytes_total > 0) {
-                ctx->progress = (double)verified / (double)ctx->bytes_total * 100.0;
-                snprintf(ctx->message, sizeof(ctx->message), "Verifying: %.1f%%", ctx->progress);
-            } else {
-                snprintf(ctx->message, sizeof(ctx->message), "Verifying...");
-            }
-            pthread_mutex_unlock(&app.mutex);
-            write_status_snapshot_throttled(ctx, 0);
-        }
-
-        if (ctx->cancelled || signal_received) {
-            if (src_fd >= 0) close(src_fd);
-            if (src_pid > 0) {
-                kill(src_pid, SIGTERM);
-                int status = 0;
-                while (waitpid(src_pid, &status, 0) < 0 && errno == EINTR) {}
-            }
-            src_fd = -1;
-            src_pid = -1;
-            free(verify_buffer);
-            pthread_mutex_lock(&app.mutex);
-            ctx->state = STATE_CANCELLED;
-            snprintf(ctx->message, sizeof(ctx->message), "Cancelled by user");
-            pthread_mutex_unlock(&app.mutex);
-            write_status_snapshot(ctx);
-            goto cleanup;
-        }
-
-        if (close_image_reader(src_fd, src_pid, src_mode) != 0) {
-            src_fd = -1;
-            src_pid = -1;
-            verify_failed = 1;
-        }
-        src_fd = -1;
-        src_pid = -1;
-        
-        free(verify_buffer);
-        if (verified != ctx->bytes_written) verify_failed = 1;
-        if (verify_failed) {
-            pthread_mutex_lock(&app.mutex);
-            ctx->state = STATE_ERROR;
-            ctx->error_code = EIO;
-            snprintf(ctx->message, sizeof(ctx->message), "Verification failed!");
-            pthread_mutex_unlock(&app.mutex);
-            write_status_snapshot(ctx);
-            log_message("ERROR", "Verification failed");
-            goto cleanup;
-        }
-        
-        log_message("INFO", "Verification successful");
     }
-    
-    if (ctx->make_bootable && ctx->mode != WRITE_MODE_WINDOWS) {
-        pthread_mutex_lock(&app.mutex);
-        ctx->state = STATE_PREPARING;
-        snprintf(ctx->message, sizeof(ctx->message), "Setting up bootable...");
-        pthread_mutex_unlock(&app.mutex);
-        write_status_snapshot(ctx);
-
-        setup_windows_boot(device_path, ctx->partition_scheme);
+    if (write_cancelled(ctx)) goto cleanup;
+    if (close(dst_fd) != 0) {
+        dst_fd = -1;
+        set_write_error(ctx, errno, "Cannot close target disk");
+        goto cleanup;
     }
+    dst_fd = -1;
+    set_write_status(ctx, STATE_COMPLETE, 100.0, "Complete!");
 
-    pthread_mutex_lock(&app.mutex);
-    ctx->state = STATE_COMPLETE;
-    ctx->progress = 100.0;
-    snprintf(ctx->message, sizeof(ctx->message), "Complete!");
-    pthread_mutex_unlock(&app.mutex);
-    write_status_snapshot(ctx);
-    log_message("INFO", "Write completed successfully");
-    
 cleanup:
+    read_ahead_stop(&reader);
+    abort_image_reader(src_fd, src_pid);
+    int cancelled = write_cancelled(ctx) || ctx->state == STATE_CANCELLED;
+    if (dst_fd >= 0) {
+        if (needs_flush) {
+            if (cancelled) set_write_status(ctx, STATE_SYNCING, -1, "Stopping and flushing partial write...");
+            if (flush_disk(dst_fd) != 0)
+                log_message("ERROR", "Flush after incomplete write failed: %s", strerror(errno));
+        }
+        close(dst_fd);
+    }
+    if (image_fd >= 0) close(image_fd);
+    free(compare);
+    free(buffer);
+    if (cancelled && ctx->state != STATE_COMPLETE)
+        set_write_status(ctx, STATE_CANCELLED, -1, "Cancelled by user");
     write_status_snapshot_throttled(ctx, 1);
-    if ((ctx->state == STATE_CANCELLED || signal_received) && src_pid > 0)
-        kill(src_pid, SIGTERM);
-    if (buffer) free(buffer);
-    if (src_fd >= 0) close_image_reader(src_fd, src_pid, src_mode);
-    if (dst_fd >= 0) close(dst_fd);
-
     pthread_mutex_lock(&app.mutex);
     app.running = 0;
     pthread_mutex_unlock(&app.mutex);
-    
     return NULL;
 }
 
@@ -3429,18 +3906,65 @@ typedef struct {
 typedef struct {
     uint64_t generation;
     char path[MAX_PATH_LEN];
+    image_info_t image;
+    char error[512];
 } image_probe_t;
 
+static int gui_windows_mode(void) {
+    return windows_mode_supported() && app.bootable_check &&
+           gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app.bootable_check));
+}
+
+static int selection_ready(void) {
+    const device_t *target = app.selected_device;
+    if (!disk_writes_supported() || app.image_probing || app.devices_probing ||
+        app.image_error[0] || !app.image.path[0] || !writable_image_type(app.image.type) ||
+        !target || target->readonly || !target->sector_size || !target->size) return 0;
+    return app.image.compressed || gui_windows_mode() || app.image.size <= target->size;
+}
+
 static void update_write_enabled(void) {
-    int enabled = !app.running;
-    if (app.browse_button) gtk_widget_set_sensitive(app.browse_button, enabled);
-    if (app.refresh_button) gtk_widget_set_sensitive(app.refresh_button, enabled);
-    if (app.device_list) gtk_widget_set_sensitive(app.device_list, enabled);
-    if (app.write_button)
-        gtk_widget_set_sensitive(app.write_button,
-                                 enabled && !app.image_probing && !app.devices_probing &&
-                                 app.selected_device && app.image.path[0] &&
-                                 writable_image_type(app.image.type));
+    int enabled = !app.running && !app.timer_id && !app.chooser_open;
+    gtk_widget_set_sensitive(app.browse_button, enabled);
+    gtk_widget_set_sensitive(app.image_entry, enabled);
+    gtk_widget_set_sensitive(app.refresh_button, enabled && !app.devices_probing);
+    gtk_widget_set_sensitive(app.device_list, enabled && !app.devices_probing);
+    gtk_widget_set_sensitive(app.verify_check, enabled);
+    gtk_widget_set_sensitive(app.sync_check, enabled);
+    gtk_widget_set_sensitive(app.blocksize_combo, enabled);
+    gtk_widget_set_sensitive(app.bootable_check, enabled && windows_mode_supported() &&
+                             !app.image_probing && app.image.type == IMG_ISO && !app.image_error[0]);
+    gtk_widget_set_sensitive(app.partition_combo, enabled && gui_windows_mode());
+    gtk_widget_set_sensitive(app.write_button, enabled && selection_ready());
+}
+
+static void update_ready_status(void) {
+    if (app.running || app.timer_id) return;
+    const char *message = "Ready to write";
+    char ready[512];
+    if (app.image_probing) message = "Inspecting image...";
+    else if (app.image_error[0]) message = app.image_error;
+    else if (app.devices_probing) message = "Scanning devices...";
+    else if (!disk_writes_supported()) message = "Disk writing is unavailable on this operating system";
+    else if (app.device_scan_failed) message = "Device scan failed. Try refreshing the device list.";
+    else if (!app.device_count) message = "Connect a target drive and click Refresh Devices";
+    else if (!app.image.path[0]) message = "Choose a disk image";
+    else if (!app.selected_device) message = "Select a target disk";
+    else if (app.selected_device->readonly) message = "This drive is read-only";
+    else if (!app.selected_device->sector_size) message = "Cannot determine this drive's sector size";
+    else if (!app.image.compressed && !gui_windows_mode() && app.image.size > app.selected_device->size)
+        message = "The selected image is larger than the target";
+    else if (app.image.is_windows && !gui_windows_mode()) message = "Windows ISO selected (raw copy may not boot)";
+    else {
+        char size[32];
+        format_size(app.image.size, size, sizeof(size));
+        snprintf(ready, sizeof(ready), "%s · %s · Ready to write",
+                 get_image_type_name(app.image.type), size);
+        message = ready;
+    }
+    gtk_label_set_text(GTK_LABEL(app.status_label), message);
+    gtk_widget_set_tooltip_text(app.status_label, message);
+    update_write_enabled();
 }
 
 static void device_probe_worker(GTask *task, gpointer source_object,
@@ -3459,48 +3983,57 @@ static void device_probe_finished(GObject *source, GAsyncResult *result,
     if (probe->generation != app.device_probe_generation) return;
     app.devices_probing = 0;
     if (app.running) { update_write_enabled(); return; }
+    device_t previous = {0};
+    if (app.selected_device) previous = *app.selected_device;
     app.selected_device = NULL;
     gtk_list_store_clear(app.device_store);
-    app.device_count = probe->count;
-    if (app.device_count < 0) app.device_count = 0;
+    app.device_scan_failed = probe->count < 0;
+    app.device_count = probe->count > 0 ? probe->count : 0;
     if (app.device_count > MAX_DEVICES) app.device_count = MAX_DEVICES;
     memcpy(app.devices, probe->devices, sizeof(device_t) * (size_t)app.device_count);
-    for (int i = 0; i < app.device_count; i++) {
+    GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(app.device_list));
+    for (int i = 0; i < app.device_count; ++i) {
         device_t *dev = &app.devices[i];
-        char size_str[32], display[MAX_PATH_LEN + 512];
-        format_size(dev->size, size_str, sizeof(size_str));
-        snprintf(display, sizeof(display), "%s - %s - %s%s%s", dev->path, size_str,
-                 dev->model[0] ? dev->model : "Disk",
-                 dev->removable ? " [Removable]" : "",
-                 dev->readonly ? " [Read-Only]" : "");
+        char size[32], model[512];
+        format_size(dev->size, size, sizeof(size));
+        snprintf(model, sizeof(model), "%s%s%s", dev->model[0] ? dev->model : "Disk",
+                 dev->readonly ? " · Read-only" : "",
+                 dev->removable ? " · External" : "");
         GtkTreeIter iter;
         gtk_list_store_append(app.device_store, &iter);
-        gtk_list_store_set(app.device_store, &iter, 0, display, 1, i, -1);
+        gtk_list_store_set(app.device_store, &iter, 0, dev->path, 1, i, 2, size, 3, model, -1);
+        if (previous.path[0] && same_device(&previous, dev)) gtk_tree_selection_select_iter(selection, &iter);
     }
-    gtk_label_set_text(GTK_LABEL(app.status_label), "Select a target device");
-    update_write_enabled();
+    update_ready_status();
 }
 
 void update_device_list(void) {
-    if (app.running) return;
+    if (app.running || app.devices_probing) return;
     device_probe_t *probe = g_try_new0(device_probe_t, 1);
-    if (!probe) return;
+    if (!probe) {
+        gtk_label_set_text(GTK_LABEL(app.status_label), "Cannot allocate device scan");
+        return;
+    }
     probe->generation = ++app.device_probe_generation;
     app.devices_probing = 1;
-    gtk_label_set_text(GTK_LABEL(app.status_label), "Scanning devices in background...");
-    update_write_enabled();
+    update_ready_status();
     GTask *task = g_task_new(NULL, NULL, device_probe_finished, NULL);
     g_task_set_task_data(task, probe, g_free);
     g_task_run_in_thread(task, device_probe_worker);
     g_object_unref(task);
 }
 
+static int image_probe_cancelled(void *data) {
+    return g_cancellable_is_cancelled(G_CANCELLABLE(data));
+}
+
 static void image_probe_worker(GTask *task, gpointer source_object,
                                gpointer task_data, GCancellable *cancellable) {
-    (void)source_object; (void)cancellable;
+    (void)source_object;
     image_probe_t *probe = task_data;
-    int result = is_windows_image(probe->path);
-    g_task_return_int(task, result);
+    int result = inspect_image(probe->path, -1, &probe->image, image_probe_cancelled,
+                               cancellable, probe->error, sizeof(probe->error));
+    g_task_return_boolean(task, result == 0);
 }
 
 static void image_probe_finished(GObject *source, GAsyncResult *result,
@@ -3508,142 +4041,170 @@ static void image_probe_finished(GObject *source, GAsyncResult *result,
     (void)source; (void)user_data;
     GTask *task = G_TASK(result);
     image_probe_t *probe = g_task_get_task_data(task);
-    int confidence = g_task_propagate_int(task, NULL);
+    gboolean ok = g_task_propagate_boolean(task, NULL);
     if (probe->generation != app.image_probe_generation) return;
+    g_clear_object(&app.image_cancellable);
     app.image_probing = 0;
-    app.image.is_windows = confidence;
-    gtk_label_set_text(GTK_LABEL(app.status_label),
-                       confidence >= 2 ? "Windows installer ISO detected" :
-                       "Image inspection complete");
-    update_write_enabled();
+    if (ok) {
+        app.image = probe->image;
+        app.image_error[0] = '\0';
+    } else {
+        memset(&app.image, 0, sizeof(app.image));
+        snprintf(app.image_error, sizeof(app.image_error), "%s",
+                 probe->error[0] ? probe->error : "Could not inspect image");
+    }
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app.bootable_check),
+                                 ok && app.image.is_windows && windows_mode_supported());
+    update_ready_status();
 }
 
-void on_browse_clicked(GtkButton *button, gpointer user_data) {
-    (void)button;
-    (void)user_data;
-    
-    GtkWidget *dialog = gtk_file_chooser_dialog_new(
-        "Select Disk Image",
-        GTK_WINDOW(app.window),
-        GTK_FILE_CHOOSER_ACTION_OPEN,
-        "_Cancel", GTK_RESPONSE_CANCEL,
-        "_Open", GTK_RESPONSE_ACCEPT,
-        NULL);
-    
-    GtkFileFilter *filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, "Disk Images");
-    gtk_file_filter_add_pattern(filter, "*.iso");
-    gtk_file_filter_add_pattern(filter, "*.img");
-    gtk_file_filter_add_pattern(filter, "*.raw");
-    gtk_file_filter_add_pattern(filter, "*.dmg");
-    gtk_file_filter_add_pattern(filter, "*.vhd");
-    gtk_file_filter_add_pattern(filter, "*.vhdx");
-    gtk_file_filter_add_pattern(filter, "*.vdi");
-    gtk_file_filter_add_pattern(filter, "*.vmdk");
-    gtk_file_filter_add_pattern(filter, "*.qcow");
-    gtk_file_filter_add_pattern(filter, "*.qcow2");
-    gtk_file_filter_add_pattern(filter, "*.xz");
-    gtk_file_filter_add_pattern(filter, "*.gz");
-    gtk_file_filter_add_pattern(filter, "*.bz2");
-    gtk_file_filter_add_pattern(filter, "*.zst");
-    gtk_file_filter_add_pattern(filter, "*.lz4");
-    gtk_file_filter_add_pattern(filter, "*.zip");
-    gtk_file_filter_add_pattern(filter, "*.wim");
-    gtk_file_filter_add_pattern(filter, "*.swm");
-    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
-    
-    GtkFileFilter *all_filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(all_filter, "All Files");
-    gtk_file_filter_add_pattern(all_filter, "*");
-    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), all_filter);
-    
-    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
-        char *filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
-        
-        struct stat st;
-        if (!filename || strlen(filename) >= sizeof(app.image.path) ||
-            lstat(filename, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-            gtk_label_set_text(GTK_LABEL(app.status_label), "Invalid image: choose a nonempty regular file");
-            g_free(filename);
-            gtk_widget_destroy(dialog);
-            return;
-        }
-        snprintf(app.image.path, sizeof(app.image.path), "%s", filename);
-        
-        char *basename_ptr = strrchr(filename, '/');
-        strncpy(app.image.name, basename_ptr ? basename_ptr + 1 : filename, 
-                sizeof(app.image.name) - 1);
-        
-        app.image.size = (uint64_t)st.st_size;
-        
-        app.image.type = detect_image_type(filename);
-        app.image.compressed = is_compressed_image(app.image.type);
-        app.image.is_windows = 0;
-        app.image_probe_generation++;
-        app.image_probing = 0;
-        if (!writable_image_type(app.image.type)) {
-            gtk_label_set_text(GTK_LABEL(app.status_label), "Unsupported image container: convert to raw first");
-        } else if (app.image.type == IMG_ISO) {
-            image_probe_t *probe = g_try_new0(image_probe_t, 1);
-            if (probe) {
-                probe->generation = app.image_probe_generation;
-                snprintf(probe->path, sizeof(probe->path), "%s", filename);
-                app.image_probing = 1;
-                GTask *task = g_task_new(NULL, NULL, image_probe_finished, NULL);
-                g_task_set_task_data(task, probe, g_free);
-                g_task_run_in_thread(task, image_probe_worker);
-                g_object_unref(task);
-                gtk_label_set_text(GTK_LABEL(app.status_label), "Inspecting ISO in background...");
-            }
-        }
-        
-        char display[MAX_PATH_LEN + 128];
-        char size_str[32];
-        format_size(app.image.size, size_str, sizeof(size_str));
-        snprintf(display, sizeof(display), "%s (%s, %s)", 
-                 app.image.name, size_str, get_image_type_name(app.image.type));
-        
-        gtk_entry_set_text(GTK_ENTRY(app.image_entry), display);
-        update_write_enabled();
-        
-        g_free(filename);
-        
-        log_message("INFO", "Selected image: %s (%lu bytes, type: %s)",
-                    app.image.path, (unsigned long)app.image.size,
-                    get_image_type_name(app.image.type));
+static void invalidate_image(void) {
+    ++app.image_probe_generation;
+    if (app.image_cancellable) g_cancellable_cancel(app.image_cancellable);
+    g_clear_object(&app.image_cancellable);
+    app.image_probing = 0;
+    memset(&app.image, 0, sizeof(app.image));
+    app.image_error[0] = '\0';
+    if (app.bootable_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app.bootable_check), FALSE);
+}
+
+static void queue_image_probe(const char *filename) {
+    if (app.running) return;
+    invalidate_image();
+    if (!filename || !*filename || strlen(filename) >= MAX_PATH_LEN) {
+        snprintf(app.image_error, sizeof(app.image_error), "Invalid image file path");
+        update_ready_status();
+        return;
     }
-    
-    gtk_widget_destroy(dialog);
+    gchar *display = g_filename_display_name(filename);
+    app.setting_image_entry = 1;
+    gtk_entry_set_text(GTK_ENTRY(app.image_entry), display);
+    app.setting_image_entry = 0;
+    g_free(display);
+    image_probe_t *probe = g_try_new0(image_probe_t, 1);
+    if (!probe) {
+        snprintf(app.image_error, sizeof(app.image_error), "Cannot allocate image inspection");
+        update_ready_status();
+        return;
+    }
+    probe->generation = app.image_probe_generation;
+    snprintf(probe->path, sizeof(probe->path), "%s", filename);
+    app.image_cancellable = g_cancellable_new();
+    app.image_probing = 1;
+    update_ready_status();
+    GTask *task = g_task_new(NULL, app.image_cancellable, image_probe_finished, NULL);
+    g_task_set_task_data(task, probe, g_free);
+    g_task_run_in_thread(task, image_probe_worker);
+    g_object_unref(task);
+}
+
+static void on_image_entry_changed(GtkEditable *editable, gpointer data) {
+    (void)editable; (void)data;
+    if (app.setting_image_entry || app.running) return;
+    invalidate_image();
+    snprintf(app.image_error, sizeof(app.image_error), "Press Enter to inspect the image path");
+    update_ready_status();
+}
+
+static void on_image_entry_activate(GtkEntry *entry, gpointer data) {
+    (void)data;
+    gchar *filename = g_filename_from_utf8(gtk_entry_get_text(entry), -1, NULL, NULL, NULL);
+    queue_image_probe(filename);
+    g_free(filename);
+}
+
+static void configure_image_chooser(GtkFileChooser *chooser) {
+    gtk_file_chooser_set_local_only(chooser, TRUE);
+    GtkFileFilter *filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "Disk images and compressed images");
+    const char *patterns[] = {"*.iso", "*.ISO", "*.img", "*.IMG", "*.raw", "*.RAW",
+                              "*.xz", "*.XZ", "*.gz", "*.GZ", "*.bz2", "*.BZ2",
+                              "*.zst", "*.ZST", "*.lz4", "*.LZ4", NULL};
+    for (int i = 0; patterns[i]; ++i) gtk_file_filter_add_pattern(filter, patterns[i]);
+    gtk_file_chooser_add_filter(chooser, filter);
+    GtkFileFilter *all = gtk_file_filter_new();
+    gtk_file_filter_set_name(all, "All files");
+    gtk_file_filter_add_pattern(all, "*");
+    gtk_file_chooser_add_filter(chooser, all);
+}
+
+static void image_chooser_closed(char *filename) {
+    app.chooser_open = 0;
+    if (filename) queue_image_probe(filename);
+    else update_ready_status();
+    g_free(filename);
+}
+
+#if GTK_CHECK_VERSION(3, 20, 0)
+static void on_native_chooser_response(GtkNativeDialog *dialog, gint response, gpointer data) {
+    (void)data;
+    char *filename = response == GTK_RESPONSE_ACCEPT ?
+                     gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog)) : NULL;
+    gtk_native_dialog_destroy(dialog);
+    g_object_unref(dialog);
+    image_chooser_closed(filename);
+}
+#else
+static void on_chooser_response(GtkDialog *dialog, gint response, gpointer data) {
+    (void)data;
+    char *filename = response == GTK_RESPONSE_ACCEPT ?
+                     gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog)) : NULL;
+    gtk_widget_destroy(GTK_WIDGET(dialog));
+    image_chooser_closed(filename);
+}
+#endif
+
+void on_browse_clicked(GtkButton *button, gpointer user_data) {
+    (void)button; (void)user_data;
+    if (app.running || app.chooser_open) return;
+    app.chooser_open = 1;
+    update_write_enabled();
+#if GTK_CHECK_VERSION(3, 20, 0)
+    GtkFileChooserNative *dialog = gtk_file_chooser_native_new(
+        "Select Disk Image", GTK_WINDOW(app.window), GTK_FILE_CHOOSER_ACTION_OPEN, "_Open", "_Cancel");
+    configure_image_chooser(GTK_FILE_CHOOSER(dialog));
+    gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(dialog), TRUE);
+    g_signal_connect(dialog, "response", G_CALLBACK(on_native_chooser_response), NULL);
+    gtk_native_dialog_show(GTK_NATIVE_DIALOG(dialog));
+#else
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        "Select Disk Image", GTK_WINDOW(app.window), GTK_FILE_CHOOSER_ACTION_OPEN,
+        "_Cancel", GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_ACCEPT, NULL);
+    configure_image_chooser(GTK_FILE_CHOOSER(dialog));
+    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+    g_signal_connect(dialog, "response", G_CALLBACK(on_chooser_response), NULL);
+    gtk_widget_show(dialog);
+#endif
 }
 
 void on_refresh_clicked(GtkButton *button, gpointer user_data) {
-    (void)button;
-    (void)user_data;
+    (void)button; (void)user_data;
     update_device_list();
 }
 
 void on_device_selected(GtkTreeSelection *selection, gpointer user_data) {
     (void)user_data;
-    
     GtkTreeModel *model;
     GtkTreeIter iter;
-    
+    app.selected_device = NULL;
     if (gtk_tree_selection_get_selected(selection, &model, &iter)) {
         int index;
         gtk_tree_model_get(model, &iter, 1, &index, -1);
-        
-        if (index >= 0 && index < app.device_count) {
-            app.selected_device = &app.devices[index];
-            log_message("INFO", "Selected device: %s", app.selected_device->path);
-            update_write_enabled();
-        }
+        if (index >= 0 && index < app.device_count) app.selected_device = &app.devices[index];
     }
+    update_ready_status();
+}
+
+static void on_windows_mode_toggled(GtkToggleButton *button, gpointer user_data) {
+    (void)button; (void)user_data;
+    update_ready_status();
 }
 
 gboolean update_progress(gpointer user_data) {
     (void)user_data;
     double progress, speed;
     time_t eta;
+    uint64_t total;
     int running;
     write_state_t state;
     char message[512];
@@ -3651,6 +4212,7 @@ gboolean update_progress(gpointer user_data) {
     progress = app.ctx.progress;
     speed = app.ctx.speed;
     eta = app.ctx.eta;
+    total = app.ctx.bytes_total;
     state = app.ctx.state;
     snprintf(message, sizeof(message), "%s", app.ctx.message);
     running = app.running;
@@ -3658,7 +4220,7 @@ gboolean update_progress(gpointer user_data) {
     if (progress < 0.0) progress = 0.0;
     if (progress > 100.0) progress = 100.0;
     char percent[64];
-    if (app.image.compressed && (state == STATE_WRITING || state == STATE_VERIFYING)) {
+    if (state == STATE_WRITING && total == 0) {
         gtk_progress_bar_pulse(GTK_PROGRESS_BAR(app.progress_bar));
         snprintf(percent, sizeof(percent), "Streaming");
     } else {
@@ -3675,6 +4237,7 @@ gboolean update_progress(gpointer user_data) {
     gtk_label_set_text(GTK_LABEL(app.eta_label), eta > 0 ? eta_str : "--");
 
     if (!running) {
+        app.timer_id = 0;
         update_write_enabled();
         gtk_widget_set_sensitive(app.cancel_button, FALSE);
         if (state == STATE_COMPLETE || state == STATE_ERROR) {
@@ -3686,25 +4249,22 @@ gboolean update_progress(gpointer user_data) {
             gtk_dialog_run(GTK_DIALOG(dialog));
             gtk_widget_destroy(dialog);
         }
-        app.timer_id = 0;
         return G_SOURCE_REMOVE;
     }
     return G_SOURCE_CONTINUE;
 }
 
-/* This process is launched by sudo -A; stdout belongs only to sudo. */
-static int sudo_askpass(int argc, char **argv) {
-    const char *prompt = argc > 2 ? argv[2] : "Administrator password:";
-    if (!gtk_init_check(NULL, NULL)) {
-        fprintf(stderr, "Cannot open the display for the sudo password prompt.\n");
-        return 1;
-    }
+/* This dialog is launched by sudo -A; stdout belongs only to sudo. */
+static int prompt_password(const char *prompt) {
     GtkWidget *dialog = gtk_dialog_new_with_buttons(
         "UnixImage — Administrator authentication", NULL, GTK_DIALOG_MODAL,
         "_Cancel", GTK_RESPONSE_CANCEL, "_Authenticate", GTK_RESPONSE_OK, NULL);
+    gtk_window_set_position(GTK_WINDOW(dialog), GTK_WIN_POS_CENTER);
+    gtk_window_set_keep_above(GTK_WINDOW(dialog), TRUE);
     GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     gtk_container_set_border_width(GTK_CONTAINER(content), 12);
     GtkWidget *label = gtk_label_new(prompt);
+    gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
     gtk_box_pack_start(GTK_BOX(content), label, FALSE, FALSE, 6);
     GtkWidget *entry = gtk_entry_new();
     gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
@@ -3714,6 +4274,7 @@ static int sudo_askpass(int argc, char **argv) {
     gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_OK);
     gtk_widget_show_all(dialog);
     gtk_widget_grab_focus(entry);
+    gtk_window_present(GTK_WINDOW(dialog));
     int result = 1;
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_OK) {
         const char *password = gtk_entry_get_text(GTK_ENTRY(entry));
@@ -3724,100 +4285,80 @@ static int sudo_askpass(int argc, char **argv) {
     return result;
 }
 
-static int find_program_path(const char *program, char *out, size_t out_len) {
-    return trusted_command(program, out, out_len);
+static int sudo_askpass(int argc, char **argv) {
+    gtk_disable_setlocale();
+    if (!gtk_init_check(NULL, NULL)) {
+        fprintf(stderr, "Cannot open the display for the sudo password prompt.\n");
+        return 1;
+    }
+    return prompt_password(argc > 2 ? argv[2] : "Administrator password:");
 }
 
 static gboolean privileged_status_poll(gpointer user_data) {
-    privileged_write_job_t *job = (privileged_write_job_t *)user_data;
-    FILE *f = fopen(job->status_file, "r");
-    if (!f) {
-        if (time(NULL) - job->start_time > 15) {
-            gtk_label_set_text(GTK_LABEL(app.status_label), "Waiting for administrator authentication or privileged writer startup...");
-            gtk_progress_bar_pulse(GTK_PROGRESS_BAR(app.progress_bar));
-        }
-        return G_SOURCE_CONTINUE;
-    }
-
+    privileged_write_job_t *job = user_data;
     struct flock lock = {0};
     lock.l_type = F_RDLCK;
     lock.l_whence = SEEK_SET;
-    if (fcntl(fileno(f), F_SETLK, &lock) != 0) {
-        fclose(f);
+    lock.l_len = STATUS_CANCEL_OFFSET;
+    if (fcntl(job->status_descriptor, F_SETLK, &lock) != 0) return G_SOURCE_CONTINUE;
+    char record[1200];
+    ssize_t n = pread(job->status_descriptor, record, sizeof(record) - 1, 0);
+    lock.l_type = F_UNLCK;
+    (void)fcntl(job->status_descriptor, F_SETLK, &lock);
+    if (n <= 0) {
+        gtk_progress_bar_pulse(GTK_PROGRESS_BAR(app.progress_bar));
         return G_SOURCE_CONTINUE;
     }
-    double progress = 0.0;
-    unsigned long long bytes_written = 0;
-    unsigned long long bytes_total = 0;
-    double speed = 0.0;
+    record[n] = '\0';
+    double progress = 0, speed = 0;
+    unsigned long long bytes_written = 0, bytes_total = 0;
     long eta = 0;
-    int state = 0;
-    char message[512] = "";
-
-    int ok = fscanf(f, "%lf\n%llu\n%llu\n%lf\n%ld\n%d\n",
-                    &progress, &bytes_written, &bytes_total, &speed, &eta, &state) == 6;
-    if (ok && fgets(message, sizeof(message), f)) {
-        message[strcspn(message, "\r\n")] = '\0';
-    }
-    lock.l_type = F_UNLCK;
-    (void)fcntl(fileno(f), F_SETLK, &lock);
-    fclose(f);
-
-    if (!ok) return G_SOURCE_CONTINUE;
+    int state = 0, message_start = 0;
+    if (sscanf(record, "%lf\n%llu\n%llu\n%lf\n%ld\n%d\n%n",
+               &progress, &bytes_written, &bytes_total, &speed, &eta, &state, &message_start) != 6 ||
+        state < STATE_IDLE || state > STATE_CANCELLED) return G_SOURCE_CONTINUE;
     job->status_seen = 1;
-
-    if (message[0]) {
-        gtk_label_set_text(GTK_LABEL(app.status_label), message);
-        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.progress_bar), message);
-    }
-
-    if (bytes_total > 0 || progress > 0.0) {
-        double fraction = progress / 100.0;
-        if (fraction < 0.0) fraction = 0.0;
-        if (fraction > 1.0) fraction = 1.0;
-        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.progress_bar), fraction);
-    } else {
+    char *message = record + message_start;
+    message[strcspn(message, "\r\n")] = '\0';
+    if (job->cancel_requested && state != STATE_COMPLETE && state != STATE_CANCELLED && state != STATE_ERROR)
+        message = "Cancellation requested; waiting for writer...";
+    gtk_label_set_text(GTK_LABEL(app.status_label), message);
+    if ((state == STATE_WRITING && !bytes_total) || state == STATE_PREPARING || state == STATE_UNMOUNTING) {
         gtk_progress_bar_pulse(GTK_PROGRESS_BAR(app.progress_bar));
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.progress_bar),
+                                  state == STATE_WRITING ? "Streaming" : "Preparing");
+    } else {
+        double fraction = progress >= 0 && progress <= 100 ? progress / 100.0 : 0.0;
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.progress_bar), fraction);
+        char percent[64];
+        snprintf(percent, sizeof(percent), "%.1f%%", fraction * 100);
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.progress_bar), percent);
     }
-
-    if (speed > 0.0) {
-        char speed_buf[32];
-        format_speed(speed, speed_buf, sizeof(speed_buf));
-        gtk_label_set_text(GTK_LABEL(app.speed_label), speed_buf);
-    }
-
-    if (eta > 0) {
-        char eta_buf[32];
-        format_time((time_t)eta, eta_buf, sizeof(eta_buf));
-        gtk_label_set_text(GTK_LABEL(app.eta_label), eta_buf);
-    }
-
+    char speed_text[32], eta_text[32];
+    format_speed(speed, speed_text, sizeof(speed_text));
+    format_time((time_t)eta, eta_text, sizeof(eta_text));
+    gtk_label_set_text(GTK_LABEL(app.speed_label), speed > 0 ? speed_text : "—");
+    gtk_label_set_text(GTK_LABEL(app.eta_label), eta > 0 ? eta_text : "—");
     return G_SOURCE_CONTINUE;
 }
 
 static const char *gui_privilege_tool(void) {
-#if defined(__linux__)
     char path[PATH_MAX];
+    /* The GTK askpass prompt works on Quartz, Wayland and X11 without depending
+     * on a running polkit agent. Keep pkexec as a Linux fallback. */
+    if (trusted_command("sudo", path, sizeof(path)) == 0) return "sudo";
+#if defined(__linux__)
     if (trusted_command("pkexec", path, sizeof(path)) == 0) return "pkexec";
 #endif
-    char path2[PATH_MAX];
-    if (trusted_command("sudo", path2, sizeof(path2)) == 0) return "sudo";
     return NULL;
 }
 
-static int run_privileged_cli_write(privileged_write_job_t *job) {
-    char tool_path[MAX_PATH_LEN];
+static int launch_privileged_cli_write(privileged_write_job_t *job, const char *tool_path, int use_sudo) {
     char block_size_arg[32];
-    const char *tool = gui_privilege_tool();
     if (!app_exe_path[0]) {
         snprintf(job->last_output, sizeof(job->last_output), "Cannot resolve the UnixImage executable path");
         return -1;
     }
-    if (!tool || find_program_path(tool, tool_path, sizeof(tool_path)) != 0) {
-        snprintf(job->last_output, sizeof(job->last_output), "Install sudo to authenticate graphical disk writes");
-        return 127;
-    }
-
     int result = -1;
     gchar *helper_dir = NULL, *helper_path = NULL;
     gchar **env = g_get_environ();
@@ -3833,7 +4374,6 @@ static int run_privileged_cli_write(privileged_write_job_t *job) {
     for (int i = 0; unsafe_env[i]; i++) {
         env = g_environ_unsetenv(env, unsafe_env[i]);
     }
-    int use_sudo = strcmp(tool, "sudo") == 0;
     if (use_sudo) {
         /* A private helper handles arbitrary sudo/PAM prompts, with no password
          * in argv, the environment, a file, or the writer's captured output. */
@@ -3862,7 +4402,7 @@ static int run_privileged_cli_write(privileged_write_job_t *job) {
     snprintf(block_size_arg, sizeof(block_size_arg), "%lu", (unsigned long)job->block_size);
     const char *part = job->partition_scheme == PARTscheme_GPT ? "gpt" :
                        job->partition_scheme == PARTscheme_MBR ? "mbr" : "auto";
-    char *argv[32];
+    const char *argv[32];
     int n = 0;
     argv[n++] = tool_path;
     if (use_sudo) {
@@ -3875,25 +4415,29 @@ static int run_privileged_cli_write(privileged_write_job_t *job) {
     argv[n++] = "-i"; argv[n++] = job->image_path;
     argv[n++] = "-d"; argv[n++] = job->device_path;
     argv[n++] = "-b"; argv[n++] = block_size_arg;
-    argv[n++] = "--partition"; argv[n++] = (char *)part;
+    argv[n++] = "--partition"; argv[n++] = part;
     argv[n++] = "--status-file"; argv[n++] = job->status_file;
     if (job->sync_writes) argv[n++] = "--extra-flush";
-    if (job->windows) argv[n++] = "--windows";
+    argv[n++] = job->windows ? "--windows" : "--raw";
+    if (job->target_identity[0]) {
+        argv[n++] = "--expect-target"; argv[n++] = job->target_identity;
+    }
+    if (job->image_identity[0]) {
+        argv[n++] = "--expect-image"; argv[n++] = job->image_identity;
+    }
     if (job->verify) argv[n++] = "-V";
     argv[n++] = "-y";
     argv[n] = NULL;
 
     int pipefd[2];
-    if (pipe(pipefd) != 0) goto cleanup;
-    pid_t pid = fork();
-    if (pid < 0) { close(pipefd[0]); close(pipefd[1]); goto cleanup; }
-    if (pid == 0) {
-        close(pipefd[0]);
-        if (dup2(pipefd[1], STDOUT_FILENO) < 0 || dup2(pipefd[1], STDERR_FILENO) < 0)
-            _exit(126);
-        close(pipefd[1]);
-        execve(tool_path, argv, env);
-        _exit(127);
+    if (make_pipe(pipefd) != 0) {
+        snprintf(job->last_output, sizeof(job->last_output), "Cannot create writer output pipe: %s", strerror(errno));
+        goto cleanup;
+    }
+    pid_t pid;
+    if (spawn_redirected(tool_path, argv, env, -1, pipefd[1], pipefd[1], &pid) != 0) {
+        snprintf(job->last_output, sizeof(job->last_output), "Cannot start privileged writer: %s", strerror(errno));
+        close(pipefd[0]); close(pipefd[1]); goto cleanup;
     }
 
     close(pipefd[1]);
@@ -3902,7 +4446,6 @@ static int run_privileged_cli_write(privileged_write_job_t *job) {
         ssize_t nr = read(pipefd[0], buf, sizeof(buf));
         if (nr < 0) { if (errno == EINTR) continue; break; }
         if (nr == 0) break;
-        job->started = 1;
         size_t copy_len = (size_t)nr, cur_len = strlen(job->last_output);
         if (cur_len + copy_len >= sizeof(job->last_output)) {
             size_t drop = cur_len + copy_len - sizeof(job->last_output) + 1;
@@ -3929,232 +4472,164 @@ cleanup:
     return result;
 }
 
-static gboolean privileged_write_finished(gpointer user_data) {
-    privileged_write_job_t *job = (privileged_write_job_t *)user_data;
-
-    if (job->poll_id) {
-        g_source_remove(job->poll_id);
-        job->poll_id = 0;
+static int run_privileged_cli_write(privileged_write_job_t *job) {
+    char tool_path[PATH_MAX];
+    const char *tool = gui_privilege_tool();
+    if (!tool || trusted_command(tool, tool_path, sizeof(tool_path)) != 0) {
+        snprintf(job->last_output, sizeof(job->last_output), "Install sudo to authenticate graphical disk writes");
+        return 127;
     }
+    return launch_privileged_cli_write(job, tool_path, strcmp(tool, "sudo") == 0);
+}
 
+static gboolean privileged_write_finished(gpointer user_data) {
+    privileged_write_job_t *job = user_data;
+    if (job->poll_id) g_source_remove(job->poll_id);
+    close(job->status_descriptor);
+    unlink(job->status_file);
+    app.privileged_job = NULL;
     app.running = 0;
     update_write_enabled();
     gtk_widget_set_sensitive(app.cancel_button, FALSE);
-    gtk_label_set_text(GTK_LABEL(app.status_label), job->result == 0 ? "Privileged write complete" : "Privileged write failed");
-    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.progress_bar), job->result == 0 ? "Complete" : "Failed");
+    gtk_label_set_text(GTK_LABEL(app.speed_label), "—");
+    gtk_label_set_text(GTK_LABEL(app.eta_label), "—");
 
-    GtkWidget *dialog = gtk_message_dialog_new(
-        GTK_WINDOW(app.window),
-        GTK_DIALOG_MODAL,
-        job->result == 0 ? GTK_MESSAGE_INFO : GTK_MESSAGE_ERROR,
-        GTK_BUTTONS_OK,
-        job->result == 0 ? "Image write completed successfully."
-                         : "Authentication or privileged write failed. Last output: %s",
-        job->last_output[0] ? job->last_output : "no output");
-    gtk_dialog_run(GTK_DIALOG(dialog));
-    gtk_widget_destroy(dialog);
+    gboolean cancelled = job->cancel_requested && job->result != 0;
+    const char *status = job->result == 0 ? "Complete!" : cancelled ? "Cancelled" : "Write failed";
+    gtk_label_set_text(GTK_LABEL(app.status_label), status);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.progress_bar), status);
+    if (job->result == 0) gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.progress_bar), 1.0);
 
-    if (job->status_file[0]) unlink(job->status_file);
+    if (!cancelled) {
+        GtkWidget *dialog = gtk_message_dialog_new(
+            GTK_WINDOW(app.window), GTK_DIALOG_MODAL,
+            job->result == 0 ? GTK_MESSAGE_INFO : GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
+            "%s", job->result == 0 ? "Image written successfully." :
+            job->status_seen ? "Image write failed." : "Administrator authentication or writer startup failed.");
+        if (job->result != 0 && job->last_output[0])
+            gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", job->last_output);
+        gtk_dialog_run(GTK_DIALOG(dialog));
+        gtk_widget_destroy(dialog);
+    }
     free(job);
     return G_SOURCE_REMOVE;
 }
 
 static void *privileged_write_thread(void *arg) {
-    privileged_write_job_t *job = (privileged_write_job_t *)arg;
+    privileged_write_job_t *job = arg;
     job->result = run_privileged_cli_write(job);
     g_idle_add(privileged_write_finished, job);
     return NULL;
 }
 
-void on_write_clicked(GtkButton *button, gpointer user_data) {
-    (void)button;
-    (void)user_data;
-    
-    if (strlen(app.image.path) == 0) {
-        GtkWidget *dialog = gtk_message_dialog_new(
-            GTK_WINDOW(app.window),
-            GTK_DIALOG_MODAL,
-            GTK_MESSAGE_ERROR,
-            GTK_BUTTONS_OK,
-            "Please select an image file.");
-        gtk_dialog_run(GTK_DIALOG(dialog));
-        gtk_widget_destroy(dialog);
-        return;
-    }
-    
-    if (app.selected_device == NULL) {
-        GtkWidget *dialog = gtk_message_dialog_new(
-            GTK_WINDOW(app.window),
-            GTK_DIALOG_MODAL,
-            GTK_MESSAGE_ERROR,
-            GTK_BUTTONS_OK,
-            "Please select a target device.");
-        gtk_dialog_run(GTK_DIALOG(dialog));
-        gtk_widget_destroy(dialog);
-        return;
-    }
-    
-    if (app.running || app.image_probing || app.devices_probing) return;
-    if (!writable_image_type(app.image.type)) return;
-    if (!valid_target_device_path(app.selected_device->path)) {
-        GtkWidget *dialog = gtk_message_dialog_new(
-            GTK_WINDOW(app.window), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
-            "The selected target is not a raw/block device.");
-        gtk_dialog_run(GTK_DIALOG(dialog));
-        gtk_widget_destroy(dialog);
-        return;
-    }
-#if defined(__linux__)
-    if (target_has_critical_mount_linux(app.selected_device->path)) {
-        GtkWidget *dialog = gtk_message_dialog_new(
-            GTK_WINDOW(app.window), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
-            "Refusing to overwrite a disk containing /, /home, /boot, or /boot/efi.");
-        gtk_dialog_run(GTK_DIALOG(dialog));
-        gtk_widget_destroy(dialog);
-        return;
-    }
-#endif
-
-    if (app.selected_device->readonly) {
-        GtkWidget *dialog = gtk_message_dialog_new(
-            GTK_WINDOW(app.window),
-            GTK_DIALOG_MODAL,
-            GTK_MESSAGE_ERROR,
-            GTK_BUTTONS_OK,
-            "The selected device is read-only.");
-        gtk_dialog_run(GTK_DIALOG(dialog));
-        gtk_widget_destroy(dialog);
-        return;
-    }
-    
-    char confirm_msg[MAX_PATH_LEN * 2 + 512];
-    char size_str[32];
-    format_size(app.selected_device->size, size_str, sizeof(size_str));
-    
-    snprintf(confirm_msg, sizeof(confirm_msg),
-             "WARNING: All data on %s will be permanently destroyed!\n\n"
-             "Device: %s (%s)\n"
-             "Image: %s\n\n"
-             "Are you absolutely sure you want to continue?",
-             app.selected_device->path,
-             app.selected_device->path, size_str,
-             app.image.name);
-    
+static void show_gui_error(const char *message) {
     GtkWidget *dialog = gtk_message_dialog_new(
-        GTK_WINDOW(app.window),
-        GTK_DIALOG_MODAL,
-        GTK_MESSAGE_WARNING,
-        GTK_BUTTONS_YES_NO,
-        "%s", confirm_msg);
-    
+        GTK_WINDOW(app.window), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK, "%s", message);
+    gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+}
+
+static const size_t gui_block_sizes[] = {
+    512, 4 * 1024, 64 * 1024, 1024 * 1024, 4 * 1024 * 1024,
+    8 * 1024 * 1024, 16 * 1024 * 1024, 32 * 1024 * 1024
+};
+
+void on_write_clicked(GtkButton *button, gpointer user_data) {
+    (void)button; (void)user_data;
+    if (app.running || app.timer_id || app.chooser_open || !selection_ready()) return;
+    if (!valid_target_device_path(app.selected_device->path)) {
+        show_gui_error("The selected disk is no longer available. Refresh the device list.");
+        return;
+    }
+
+    int windows = gui_windows_mode();
+    char size[32];
+    format_size(app.selected_device->size, size, sizeof(size));
+    gchar *image_name = g_filename_display_basename(app.image.path);
+    GtkWidget *dialog = gtk_message_dialog_new(
+        GTK_WINDOW(app.window), GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_YES_NO,
+        "Erase %s and write the selected image?", app.selected_device->path);
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
+        "Device: %s (%s)\nImage: %s\n\nAll existing data on this drive will be lost.%s",
+        app.selected_device->model[0] ? app.selected_device->model : app.selected_device->path,
+        size, image_name, app.image.is_windows && !windows ?
+        "\nA raw copy of a Windows installer ISO may not be bootable." : "");
+    g_free(image_name);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_NO);
     int response = gtk_dialog_run(GTK_DIALOG(dialog));
     gtk_widget_destroy(dialog);
-    
-    if (response != GTK_RESPONSE_YES) {
-        return;
-    }
-    
-    memset(&app.ctx, 0, sizeof(write_context_t));
+    if (response != GTK_RESPONSE_YES) return;
+
+    memset(&app.ctx, 0, sizeof(app.ctx));
     atomic_init(&app.ctx.cancelled, 0);
     app.ctx.bytes_total = app.image.compressed ? 0 : app.image.size;
     app.ctx.verify = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app.verify_check));
     app.ctx.sync_writes = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app.sync_check));
-    
-    int part_idx = gtk_combo_box_get_active(GTK_COMBO_BOX(app.partition_combo));
-    app.ctx.partition_scheme = (partition_scheme_t)part_idx;
-    app.ctx.make_bootable = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app.bootable_check));
-    
-    if (app.ctx.make_bootable && app.image.type != IMG_ISO && !app.image.is_windows) {
-        gtk_label_set_text(GTK_LABEL(app.status_label), "Windows mode requires a Windows ISO");
-        return;
-    }
-    if (app.ctx.make_bootable && app.image.type == IMG_ISO) app.image.is_windows = 3;
-    if (app.image.is_windows) app.ctx.make_bootable = 1;
-    
-    gchar *block_size_str = gtk_combo_box_text_get_active_text(
-        GTK_COMBO_BOX_TEXT(app.blocksize_combo));
-    app.ctx.block_size = DEFAULT_BLOCK_SIZE;
-    if (block_size_str) {
-        if (strstr(block_size_str, "512")) app.ctx.block_size = 512;
-        else if (strstr(block_size_str, "4 KB")) app.ctx.block_size = 4 * 1024;
-        else if (strstr(block_size_str, "64 KB")) app.ctx.block_size = 64 * 1024;
-        else if (strstr(block_size_str, "1 MB")) app.ctx.block_size = 1024 * 1024;
-        else if (strstr(block_size_str, "4 MB")) app.ctx.block_size = 4 * 1024 * 1024;
-        else if (strstr(block_size_str, "8 MB")) app.ctx.block_size = 8 * 1024 * 1024;
-        else if (strstr(block_size_str, "16 MB")) app.ctx.block_size = 16 * 1024 * 1024;
-        g_free(block_size_str);
-    }
+    app.ctx.mode = windows ? WRITE_MODE_WINDOWS : WRITE_MODE_RAW;
+    int part = gtk_combo_box_get_active(GTK_COMBO_BOX(app.partition_combo));
+    app.ctx.partition_scheme = part >= PARTscheme_AUTO && part <= PARTscheme_GPT ?
+                               (partition_scheme_t)part : PARTscheme_AUTO;
+    int block = gtk_combo_box_get_active(GTK_COMBO_BOX(app.blocksize_combo));
+    app.ctx.block_size = block >= 0 && (size_t)block < sizeof(gui_block_sizes) / sizeof(gui_block_sizes[0]) ?
+                         gui_block_sizes[block] : DEFAULT_BLOCK_SIZE;
 
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.progress_bar), 0.0);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.progress_bar), "Preparing");
+    gtk_label_set_text(GTK_LABEL(app.speed_label), "—");
+    gtk_label_set_text(GTK_LABEL(app.eta_label), "—");
     if (geteuid() != 0) {
-        /* Go directly from destructive-write confirmation to the OS authentication prompt. */
         if (!gui_privilege_tool()) {
-            GtkWidget *err_dialog = gtk_message_dialog_new(
-                GTK_WINDOW(app.window), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
-                "Install sudo for graphical disk writes, or run UnixImage as root. Linux also supports polkit/pkexec.");
-            gtk_dialog_run(GTK_DIALOG(err_dialog));
-            gtk_widget_destroy(err_dialog);
+            show_gui_error("Administrator authentication is unavailable. Install sudo to enable graphical writes.");
             return;
         }
-        privileged_write_job_t *job = calloc(1, sizeof(privileged_write_job_t));
-        if (!job) {
-            GtkWidget *err_dialog = gtk_message_dialog_new(
-                GTK_WINDOW(app.window), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR,
-                GTK_BUTTONS_OK, "Memory allocation failed.");
-            gtk_dialog_run(GTK_DIALOG(err_dialog));
-            gtk_widget_destroy(err_dialog);
-            return;
-        }
-
+        privileged_write_job_t *job = calloc(1, sizeof(*job));
+        if (!job) { show_gui_error("Cannot allocate a writer job."); return; }
         snprintf(job->image_path, sizeof(job->image_path), "%s", app.image.path);
         snprintf(job->device_path, sizeof(job->device_path), "%s", app.selected_device->path);
+        device_identity(app.selected_device, job->target_identity, sizeof(job->target_identity));
+        source_identity(&app.image.source_stat, job->image_identity, sizeof(job->image_identity));
         job->verify = app.ctx.verify;
         job->sync_writes = app.ctx.sync_writes;
-        job->windows = (app.ctx.make_bootable && app.image.type == IMG_ISO);
+        job->windows = windows;
         job->partition_scheme = app.ctx.partition_scheme;
         job->block_size = app.ctx.block_size;
 
         char status_template[] = "/tmp/uniximage-status-XXXXXX";
-        int status_fd = mkstemp(status_template);
-        if (status_fd < 0) {
+        job->status_descriptor = mkstemp(status_template);
+        if (job->status_descriptor < 0 || fcntl(job->status_descriptor, F_SETFD, FD_CLOEXEC) != 0) {
+            if (job->status_descriptor >= 0) {
+                close(job->status_descriptor); unlink(status_template);
+            }
             free(job);
-            GtkWidget *err_dialog = gtk_message_dialog_new(
-                GTK_WINDOW(app.window), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR,
-                GTK_BUTTONS_OK, "Failed to create privileged writer status file.");
-            gtk_dialog_run(GTK_DIALOG(err_dialog));
-            gtk_widget_destroy(err_dialog);
+            show_gui_error("Cannot create the privileged writer status channel.");
             return;
         }
-        close(status_fd);
         snprintf(job->status_file, sizeof(job->status_file), "%s", status_template);
-        job->start_time = time(NULL);
-
+        app.privileged_job = job;
         app.running = 1;
         update_write_enabled();
-        gtk_widget_set_sensitive(app.cancel_button, FALSE);
+        gtk_widget_set_sensitive(app.cancel_button, TRUE);
         gtk_label_set_text(GTK_LABEL(app.status_label), "Waiting for administrator authentication...");
-        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.progress_bar), 0.0);
         gtk_progress_bar_pulse(GTK_PROGRESS_BAR(app.progress_bar));
-        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.progress_bar), "Waiting for administrator authentication");
-        job->poll_id = g_timeout_add(250, privileged_status_poll, job);
-
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.progress_bar), "Authenticating");
+        job->poll_id = g_timeout_add(200, privileged_status_poll, job);
         pthread_t thread;
         if (pthread_create(&thread, NULL, privileged_write_thread, job) != 0) {
-            if (job->poll_id) g_source_remove(job->poll_id);
+            g_source_remove(job->poll_id);
+            close(job->status_descriptor);
             unlink(job->status_file);
             free(job);
+            app.privileged_job = NULL;
             app.running = 0;
             update_write_enabled();
-            GtkWidget *err_dialog = gtk_message_dialog_new(
-                GTK_WINDOW(app.window), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR,
-                GTK_BUTTONS_OK, "Failed to start privileged writer.");
-            gtk_dialog_run(GTK_DIALOG(err_dialog));
-            gtk_widget_destroy(err_dialog);
+            gtk_widget_set_sensitive(app.cancel_button, FALSE);
+            show_gui_error("Cannot start privileged writer.");
             return;
         }
         pthread_detach(thread);
         return;
     }
-    
+
     app.running = 1;
     update_write_enabled();
     gtk_widget_set_sensitive(app.cancel_button, TRUE);
@@ -4162,34 +4637,47 @@ void on_write_clicked(GtkButton *button, gpointer user_data) {
         app.running = 0;
         update_write_enabled();
         gtk_widget_set_sensitive(app.cancel_button, FALSE);
-        gtk_label_set_text(GTK_LABEL(app.status_label), "Cannot start writer thread");
+        show_gui_error("Cannot start writer thread.");
         return;
     }
     pthread_detach(app.write_thread);
     app.timer_id = g_timeout_add(150, update_progress, NULL);
 }
 
+static void request_gui_cancel(void) {
+    if (!app.running) return;
+    if (app.privileged_job) {
+        privileged_write_job_t *job = app.privileged_job;
+        struct flock lock = {0};
+        lock.l_type = F_WRLCK;
+        lock.l_whence = SEEK_SET;
+        lock.l_start = STATUS_CANCEL_OFFSET;
+        lock.l_len = 1;
+        if (fcntl(job->status_descriptor, F_SETLK, &lock) != 0) {
+            show_gui_error("Cannot send cancellation request to the writer.");
+            return;
+        }
+        job->cancel_requested = 1;
+    } else app.ctx.cancelled = 1;
+    gtk_label_set_text(GTK_LABEL(app.status_label), "Cancellation requested...");
+    gtk_widget_set_sensitive(app.cancel_button, FALSE);
+}
+
 void on_cancel_clicked(GtkButton *button, gpointer user_data) {
-    (void)button;
-    (void)user_data;
-    
+    (void)button; (void)user_data;
+    if (!app.running) return;
     GtkWidget *dialog = gtk_message_dialog_new(
-        GTK_WINDOW(app.window),
-        GTK_DIALOG_MODAL,
-        GTK_MESSAGE_QUESTION,
-        GTK_BUTTONS_YES_NO,
-        "Are you sure you want to cancel the write operation?");
-    
-    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_YES) {
-        app.ctx.cancelled = 1;
-    }
-    
+        GTK_WINDOW(app.window), GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO,
+        "Cancel the current write?");
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_NO);
+    int response = gtk_dialog_run(GTK_DIALOG(dialog));
     gtk_widget_destroy(dialog);
+    if (response == GTK_RESPONSE_YES) request_gui_cancel();
 }
 
 static gboolean on_window_delete(GtkWidget *widget, GdkEvent *event, gpointer data) {
     (void)widget; (void)event; (void)data;
-    if (app.running) {
+    if (app.running || app.timer_id || app.chooser_open) {
         gtk_label_set_text(GTK_LABEL(app.status_label),
                            "Finish or cancel the write before closing UnixImage");
         return TRUE;
@@ -4199,33 +4687,48 @@ static gboolean on_window_delete(GtkWidget *widget, GdkEvent *event, gpointer da
 
 static void on_exit_clicked(GtkButton *button, gpointer data) {
     (void)button; (void)data;
-    if (!app.running) gtk_main_quit();
+    if (!app.running && !app.timer_id && !app.chooser_open) gtk_main_quit();
     else gtk_label_set_text(GTK_LABEL(app.status_label),
                             "A write is active; please cancel it first");
 }
 
+static gboolean gui_signal_poll(gpointer data) {
+    (void)data;
+    if (!signal_received) return G_SOURCE_CONTINUE;
+    if (app.running) {
+        request_gui_cancel();
+        signal_received = 0;
+        return G_SOURCE_CONTINUE;
+    }
+    if (app.timer_id || app.chooser_open) return G_SOURCE_CONTINUE;
+    gtk_main_quit();
+    return G_SOURCE_REMOVE;
+}
+
 void create_gui(void) {
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(app.window), "UnixImage - Universal Disk Image Writer");
-    gtk_window_set_default_size(GTK_WINDOW(app.window), 800, 650);
+    gtk_window_set_title(GTK_WINDOW(app.window), "UnixImage");
+    gtk_window_set_default_size(GTK_WINDOW(app.window), 780, 560);
     gtk_window_set_position(GTK_WINDOW(app.window), GTK_WIN_POS_CENTER);
-    gtk_container_set_border_width(GTK_CONTAINER(app.window), 15);
+    gtk_container_set_border_width(GTK_CONTAINER(app.window), 18);
     
     g_signal_connect(app.window, "delete-event", G_CALLBACK(on_window_delete), NULL);
     g_signal_connect(app.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     
-    GtkWidget *main_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    GtkWidget *main_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_container_add(GTK_CONTAINER(app.window), main_box);
     
     GtkWidget *title_label = gtk_label_new(NULL);
     gtk_label_set_markup(GTK_LABEL(title_label), 
-                         "<span size='xx-large' weight='bold'>UnixImage Writer</span>");
-    gtk_box_pack_start(GTK_BOX(main_box), title_label, FALSE, FALSE, 5);
+                         "<span size='xx-large' weight='bold'>UnixImage</span>");
+    gtk_widget_set_halign(title_label, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(main_box), title_label, FALSE, FALSE, 0);
     
     char subtitle[256];
-    snprintf(subtitle, sizeof(subtitle), "Running on %s (%s) - Version %s",
-             get_os_name(app.os), app.os_version, VERSION);
+    snprintf(subtitle, sizeof(subtitle), "%s  ·  v%s", app.os_version, VERSION);
     GtkWidget *subtitle_label = gtk_label_new(subtitle);
+    gtk_widget_set_halign(subtitle_label, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(subtitle_label), "dim-label");
     gtk_box_pack_start(GTK_BOX(main_box), subtitle_label, FALSE, FALSE, 0);
     
     GtkWidget *image_frame = gtk_frame_new("Image File");
@@ -4234,10 +4737,11 @@ void create_gui(void) {
     GtkWidget *image_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(image_box), 10);
     gtk_container_add(GTK_CONTAINER(image_frame), image_box);
-    // i love gtk boiler
     app.image_entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(app.image_entry), "Select an image file...");
-    gtk_editable_set_editable(GTK_EDITABLE(app.image_entry), FALSE);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app.image_entry), "Choose an image or enter its path");
+    gtk_widget_set_tooltip_text(app.image_entry, "Press Enter to inspect a typed or pasted file path.");
+    g_signal_connect(app.image_entry, "changed", G_CALLBACK(on_image_entry_changed), NULL);
+    g_signal_connect(app.image_entry, "activate", G_CALLBACK(on_image_entry_activate), NULL);
     gtk_widget_set_hexpand(app.image_entry, TRUE);
     gtk_box_pack_start(GTK_BOX(image_box), app.image_entry, TRUE, TRUE, 0);
     
@@ -4259,12 +4763,21 @@ void create_gui(void) {
     gtk_widget_set_size_request(scrolled, -1, 180);
     gtk_box_pack_start(GTK_BOX(device_box), scrolled, TRUE, TRUE, 0);
     
-    app.device_store = gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_INT);
+    app.device_store = gtk_list_store_new(4, G_TYPE_STRING, G_TYPE_INT, G_TYPE_STRING, G_TYPE_STRING);
     app.device_list = gtk_tree_view_new_with_model(GTK_TREE_MODEL(app.device_store));
+    gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(app.device_list), TRUE);
     
     GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
     GtkTreeViewColumn *column = gtk_tree_view_column_new_with_attributes(
-        "Available Devices", renderer, "text", 0, NULL);
+        "Device", renderer, "text", 0, NULL);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(app.device_list), column);
+    renderer = gtk_cell_renderer_text_new();
+    column = gtk_tree_view_column_new_with_attributes("Capacity", renderer, "text", 2, NULL);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(app.device_list), column);
+    renderer = gtk_cell_renderer_text_new();
+    g_object_set(renderer, "ellipsize", PANGO_ELLIPSIZE_END, NULL);
+    column = gtk_tree_view_column_new_with_attributes("Drive", renderer, "text", 3, NULL);
+    gtk_tree_view_column_set_expand(column, TRUE);
     gtk_tree_view_append_column(GTK_TREE_VIEW(app.device_list), column);
     
     GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(app.device_list));
@@ -4298,16 +4811,17 @@ void create_gui(void) {
     
     app.blocksize_combo = gtk_combo_box_text_new();
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "512 B");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "4 KB");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "64 KB");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "1 MB");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "4 MB");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "8 MB (Default)");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "16 MB");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "4 KiB");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "64 KiB");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "1 MiB");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "4 MiB");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "8 MiB (default)");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "16 MiB");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.blocksize_combo), "32 MiB");
     gtk_combo_box_set_active(GTK_COMBO_BOX(app.blocksize_combo), 5);
     gtk_grid_attach(GTK_GRID(options_grid), app.blocksize_combo, 3, 0, 1, 1);
     
-    GtkWidget *partition_label = gtk_label_new("Partition:");
+    GtkWidget *partition_label = gtk_label_new("Windows partition:");
     gtk_grid_attach(GTK_GRID(options_grid), partition_label, 0, 1, 1, 1);
     
     app.partition_combo = gtk_combo_box_text_new();
@@ -4317,7 +4831,9 @@ void create_gui(void) {
     gtk_combo_box_set_active(GTK_COMBO_BOX(app.partition_combo), 0);
     gtk_grid_attach(GTK_GRID(options_grid), app.partition_combo, 1, 1, 1, 1);
     
-    app.bootable_check = gtk_check_button_new_with_label("Windows bootable mode (automatic for Windows ISO)");
+    app.bootable_check = gtk_check_button_new_with_label("Windows installer mode (Linux)");
+    gtk_widget_set_tooltip_text(app.bootable_check, "Automatically selected for Windows installer ISOs on Linux.");
+    g_signal_connect(app.bootable_check, "toggled", G_CALLBACK(on_windows_mode_toggled), NULL);
     gtk_grid_attach(GTK_GRID(options_grid), app.bootable_check, 0, 2, 2, 1);
     
     GtkWidget *progress_frame = gtk_frame_new("Progress");
@@ -4332,26 +4848,30 @@ void create_gui(void) {
     gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.progress_bar), "Ready");
     gtk_box_pack_start(GTK_BOX(progress_box), app.progress_bar, FALSE, FALSE, 0);
     
-    GtkWidget *status_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 20);
+    GtkWidget *status_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_box_pack_start(GTK_BOX(progress_box), status_box, FALSE, FALSE, 0);
     
     app.status_label = gtk_label_new("Ready");
-    gtk_box_pack_start(GTK_BOX(status_box), app.status_label, FALSE, FALSE, 0);
+    gtk_label_set_line_wrap(GTK_LABEL(app.status_label), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(app.status_label), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_halign(app.status_label, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(status_box), app.status_label, TRUE, TRUE, 0);
     
-    app.speed_label = gtk_label_new("");
+    app.speed_label = gtk_label_new("—");
     gtk_box_pack_start(GTK_BOX(status_box), app.speed_label, FALSE, FALSE, 0);
     
     GtkWidget *eta_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
     gtk_box_pack_end(GTK_BOX(status_box), eta_box, FALSE, FALSE, 0);
     
     gtk_box_pack_start(GTK_BOX(eta_box), gtk_label_new("ETA:"), FALSE, FALSE, 0);
-    app.eta_label = gtk_label_new("--");
+    app.eta_label = gtk_label_new("—");
     gtk_box_pack_start(GTK_BOX(eta_box), app.eta_label, FALSE, FALSE, 0);
     
     GtkWidget *button_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_box_pack_start(GTK_BOX(main_box), button_box, FALSE, FALSE, 10);
     
     app.write_button = gtk_button_new_with_label("Write Image");
+    gtk_style_context_add_class(gtk_widget_get_style_context(app.write_button), GTK_STYLE_CLASS_SUGGESTED_ACTION);
     gtk_widget_set_size_request(app.write_button, 150, 40);
     g_signal_connect(app.write_button, "clicked", G_CALLBACK(on_write_clicked), NULL);
     gtk_box_pack_start(GTK_BOX(button_box), app.write_button, TRUE, TRUE, 0);
@@ -4448,189 +4968,176 @@ void print_version(void) {
     printf("Running on: %s (%s)\n", get_os_name(app.os), app.os_version);
 }
 
-void list_devices_cli(void) {
-    printf("Available devices:\n");
-    printf("%-20s %-12s %-8s %s\n", "Device", "Size", "Type", "Model");
-    printf("--------------------------------------------------------------------------------\n");
-    
+int list_devices_cli(void) {
     app.device_count = enumerate_devices(app.devices, MAX_DEVICES);
-    
-    if (app.device_count == 0) {
-        printf("No devices found. Make sure you have proper permissions.\n");
-        return;
+    if (app.device_count < 0) {
+        fprintf(stderr, "Error: Device discovery failed on %s.\n", get_os_name(app.os));
+        return 1;
     }
-    
+    if (app.device_count == 0) {
+        printf("No accessible target disks found. Connect a drive and check permissions.\n");
+        return 0;
+    }
+    printf("%-20s %-12s %-8s %s\n", "Device", "Size", "Type", "Model");
     for (int i = 0; i < app.device_count; i++) {
         device_t *dev = &app.devices[i];
         char size_str[32];
         format_size(dev->size, size_str, sizeof(size_str));
-        
-        printf("%-20s %-12s %-8s %s\n",
-               dev->path, size_str,
-               dev->removable ? "USB" : "Fixed",
-               dev->model);
+        printf("%-20s %-12s %-8s %s%s\n", dev->path, size_str,
+               dev->removable ? "External" : "Fixed", dev->model,
+               dev->readonly ? " [Read-only]" : "");
     }
+    return 0;
 }
 
 int cli_write(const char *image_path, const char *device_path,
               int verify, int skip_confirm, size_t block_size,
               partition_scheme_t partition_scheme, int extra_flush) {
-    struct stat st;
-    if (lstat(image_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-        fprintf(stderr, "Error: Cannot access image file: %s\n", image_path);
+    char normalized[MAX_PATH_LEN];
+#if defined(__APPLE__)
+    if (macos_raw_path(device_path, normalized, sizeof(normalized)) != 0) {
+        fprintf(stderr, "Error: Select a whole external disk such as /dev/disk4 or /dev/rdisk4.\n");
         return 1;
     }
-    
+    device_path = normalized;
+#else
+    if (realpath(device_path, normalized)) device_path = normalized;
+#endif
     if (!valid_target_device_path(device_path)) {
         fprintf(stderr, "Error: Target is not a block/raw device: %s\n", device_path);
         return 1;
     }
 
-    if (strlen(image_path) >= sizeof(app.image.path)) {
-        fprintf(stderr, "Error: Image path too long.\n"); return 1;
-    }
-    snprintf(app.image.path, sizeof(app.image.path), "%s", image_path);
-    app.image.size = (uint64_t)st.st_size;
-    app.image.type = detect_image_type(image_path);
-    if (!writable_image_type(app.image.type)) {
-        fprintf(stderr, "Error: %s is not supported as a direct disk image; convert it to raw/ISO first.\n",
-                get_image_type_name(app.image.type));
+    char error[512];
+    int windows_hint = cli_force_raw ? 0 : cli_force_windows ? 3 : -1;
+    if (inspect_image(image_path, windows_hint, &app.image, NULL, NULL, error, sizeof(error)) != 0) {
+        fprintf(stderr, "Error: %s (%s)\n", error, image_path);
         return 1;
     }
-    app.image.compressed = is_compressed_image(app.image.type);
-    if (cli_force_windows && app.image.type != IMG_ISO) {
-        fprintf(stderr, "Error: --windows requires an ISO image.\n"); return 1;
+    if (cli_expected_image) {
+        char identity[192];
+        source_identity(&app.image.source_stat, identity, sizeof(identity));
+        if (strcmp(identity, cli_expected_image) != 0) {
+            fprintf(stderr, "Error: Image changed after confirmation. Select it again.\n");
+            return 1;
+        }
     }
-    app.image.is_windows = cli_force_raw ? 0 : cli_force_windows ? 3 :
-                           app.image.type == IMG_ISO ? is_windows_image(image_path) : 0;
-    
-    int found = 0;
+    if (app.image.is_windows && !windows_mode_supported()) {
+        fprintf(stderr, "Error: Windows installer USB mode requires Linux. Use --raw explicitly for a raw copy.\n");
+        return 1;
+    }
+    app.selected_device = NULL;
     app.device_count = enumerate_devices(app.devices, MAX_DEVICES);
-    for (int i = 0; i < app.device_count; i++) {
-        if (strcmp(app.devices[i].path, device_path) == 0) {
+    for (int i = 0; i < app.device_count; ++i) {
+        if (!strcmp(app.devices[i].path, device_path)) {
             app.selected_device = &app.devices[i];
-            found = 1;
             break;
         }
     }
-    
-    if (!found) {
-        fprintf(stderr, "Error: %s is not an enumerated whole disk. Refusing raw or unknown devices.\n", device_path);
+    if (!app.selected_device) {
+        fprintf(stderr, "Error: %s is not an available enumerated whole disk.\n", device_path);
         return 1;
     }
-    if (app.selected_device->readonly || app.selected_device->size == 0) {
-        fprintf(stderr, "Error: Target is read-only or size is unknown.\n");
+    const device_t *target = app.selected_device;
+    if (cli_expected_target) {
+        char identity[128];
+        device_identity(target, identity, sizeof(identity));
+        if (strcmp(identity, cli_expected_target) != 0) {
+            fprintf(stderr, "Error: Target changed after confirmation. Refresh the device list and select it again.\n");
+            return 1;
+        }
+    }
+    if (target->readonly || !target->size || !target->sector_size) {
+        fprintf(stderr, "Error: Target is read-only or its geometry is unknown.\n");
         return 1;
     }
-    if (!app.image.compressed && !app.image.is_windows &&
-        app.image.size > app.selected_device->size) {
-        fprintf(stderr, "Error: Image is larger than target device.\n"); return 1;
-    }
-
-#if defined(__linux__)
-    if (target_has_critical_mount_linux(device_path)) {
-        fprintf(stderr, "Error: Refusing to overwrite a disk containing /, /home, /boot, or /boot/efi.\n");
-        return 1;
-    }
-#endif
-
-    char img_size[32], dev_size[32];
-    format_size(app.image.size, img_size, sizeof(img_size));
-    format_size(app.selected_device->size, dev_size, sizeof(dev_size));
-    
-    printf("Image:  %s (%s, %s)\n", image_path, img_size, 
-           get_image_type_name(app.image.type));
-    printf("Device: %s (%s)\n", device_path, dev_size);
-    if (app.image.is_windows) {
-        printf("Mode:   Windows installer USB (partition, FAT32 format, file copy)\n");
-    } else if (app.image.compressed) {
-        printf("Mode:   Decompress while writing (%s)\n", get_image_type_name(app.image.type));
-    } else {
-        printf("Mode:   Raw block image write\n");
-    }
-    printf("\n");
-
-    if (!app.image.compressed && !app.image.is_windows && app.image.size > app.selected_device->size) {
+    if (!app.image.compressed && !app.image.is_windows && app.image.size > target->size) {
         fprintf(stderr, "Error: Image is larger than target device.\n");
         return 1;
     }
-    
+    if (target_is_unsafe(device_path)) {
+        fprintf(stderr, "Error: Cannot safely prove the target is separate from the system disk.\n");
+        return 1;
+    }
+    char img_size[32], dev_size[32];
+    format_size(app.image.size, img_size, sizeof(img_size));
+    format_size(target->size, dev_size, sizeof(dev_size));
+    printf("Image:  %s (%s, %s)\n", image_path, img_size, get_image_type_name(app.image.type));
+    printf("Device: %s (%s, %s)\n", device_path, dev_size, target->model);
+    if (app.image.is_windows) printf("Mode:   Windows installer USB (FAT32 and file copy)\n");
+    else if (app.image.compressed) printf("Mode:   Decompress while writing (%s)\n", get_image_type_name(app.image.type));
+    else printf("Mode:   Raw disk image write\n");
     if (!skip_confirm) {
-        printf("WARNING: All data on %s will be destroyed!\n", device_path);
+        printf("\nWARNING: All data on %s will be destroyed!\n", device_path);
         printf("Type 'yes' to continue: ");
         fflush(stdout);
-        
         char response[16];
-        if (fgets(response, sizeof(response), stdin) == NULL || 
-            strncmp(response, "yes", 3) != 0) {
+        if (!fgets(response, sizeof(response), stdin) ||
+            (strcmp(response, "yes\n") && strcmp(response, "yes\r\n") && strcmp(response, "yes"))) {
             printf("Aborted.\n");
             return 1;
         }
     }
-    
     memset(&app.ctx, 0, sizeof(write_context_t));
     atomic_init(&app.ctx.cancelled, 0);
     app.ctx.bytes_total = app.image.compressed ? 0 : app.image.size;
+    app.ctx.mode = app.image.is_windows ? WRITE_MODE_WINDOWS : WRITE_MODE_RAW;
     app.ctx.verify = verify;
     app.ctx.block_size = block_size;
     app.ctx.partition_scheme = partition_scheme;
     app.ctx.sync_writes = extra_flush;
     app.running = 1;
-    snprintf(app.ctx.message, sizeof(app.ctx.message), "Starting privileged writer...");
+    snprintf(app.ctx.message, sizeof(app.ctx.message), "Starting writer...");
     write_status_snapshot(&app.ctx);
-    
     pthread_t thread;
-    if (pthread_create(&thread, NULL, write_thread, NULL) != 0) {
-        fprintf(stderr, "Error: Failed to start write thread.\n");
+    int thread_error = pthread_create(&thread, NULL, write_thread, NULL);
+    if (thread_error != 0) {
+        fprintf(stderr, "Error: Cannot start writer: %s\n", strerror(thread_error));
         app.running = 0;
         return 1;
     }
-    
+
+    int interactive = isatty(STDOUT_FILENO);
     time_t last_update = 0;
     while (app.running) {
         time_t now = time(NULL);
-        if (now != last_update) {
+        if (now != last_update && status_fd < 0) {
             pthread_mutex_lock(&app.mutex);
-            
-            char size_written[32], size_total[32], speed[32], eta[32];
-            format_size(app.ctx.bytes_written, size_written, sizeof(size_written));
-            format_size(app.ctx.bytes_total, size_total, sizeof(size_total));
-            format_speed(app.ctx.speed, speed, sizeof(speed));
-            format_time(app.ctx.eta, eta, sizeof(eta));
-            
-            if (app.image.compressed) {
-                printf("\r[%s] %s written @ %s    ",
-                       app.ctx.message, size_written, speed);
-            } else {
-                printf("\r[%5.1f%%] %s / %s @ %s ETA: %s    ",
-                       app.ctx.progress, size_written, size_total, speed, eta);
-            }
-            fflush(stdout);
-            
+            double progress = app.ctx.progress, rate = app.ctx.speed;
+            time_t remaining = app.ctx.eta;
+            int streaming = app.ctx.state == STATE_WRITING && !app.ctx.bytes_total;
+            char message[sizeof(app.ctx.message)];
+            snprintf(message, sizeof(message), "%s", app.ctx.message);
             pthread_mutex_unlock(&app.mutex);
+            char speed[32], eta[32], percent[32];
+            format_speed(rate, speed, sizeof(speed));
+            format_time(remaining, eta, sizeof(eta));
+            if (streaming) snprintf(percent, sizeof(percent), "streaming");
+            else snprintf(percent, sizeof(percent), "%5.1f%%", progress);
+            printf("%s[%s] %s @ %s  ETA: %s    %s", interactive ? "\r" : "",
+                   percent, message, rate > 0 ? speed : "--", remaining > 0 ? eta : "--",
+                   interactive ? "" : "\n");
+            fflush(stdout);
             last_update = now;
         }
-        usleep(100000);
+        struct timespec pause = {0, 100000000L};
+        nanosleep(&pause, NULL);
     }
-    
     pthread_join(thread, NULL);
-    
-    printf("\n");
-    
+    if (interactive) printf("\n");
     if (app.ctx.state == STATE_COMPLETE) {
         printf("Success! Image written successfully.\n");
         return 0;
-    } else if (app.ctx.state == STATE_CANCELLED) {
-        printf("Cancelled.\n");
-        return 1;
-    } else {
-        printf("Error: %s\n", app.ctx.message);
-        return 1;
     }
+    if (app.ctx.state == STATE_CANCELLED) printf("Cancelled.\n");
+    else fprintf(stderr, "Error: %s\n", app.ctx.message);
+    return 1;
 }
 
 int main(int argc, char *argv[]) {
     setlocale(LC_ALL, "");
+    /* The GUI and elevated writer exchange numeric progress in a fixed format. */
+    setlocale(LC_NUMERIC, "C");
 
 #ifndef CLI_MODE
     if (argc > 1 && strcmp(argv[1], "--sudo-askpass") == 0)
@@ -4677,7 +5184,9 @@ int main(int argc, char *argv[]) {
         } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--list") == 0) {
             list_only = 1;
         } else if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--cli") == 0) {
+#ifndef CLI_MODE
             cli_mode = 1;
+#endif
         } else if (strcmp(argv[i], "-y") == 0 || strcmp(argv[i], "--yes") == 0) {
             skip_confirm = 1;
         } else if (strcmp(argv[i], "--sudo-mode") == 0) {
@@ -4696,6 +5205,10 @@ int main(int argc, char *argv[]) {
             else { fprintf(stderr, "Invalid partition scheme: %s\n", pname); return 2; }
         } else if (strcmp(argv[i], "--status-file") == 0 && i + 1 < argc) {
             status_file = argv[++i];
+        } else if (strcmp(argv[i], "--expect-target") == 0 && i + 1 < argc) {
+            cli_expected_target = argv[++i];
+        } else if (strcmp(argv[i], "--expect-image") == 0 && i + 1 < argc) {
+            cli_expected_image = argv[++i];
         } else if (strcmp(argv[i], "-V") == 0 || strcmp(argv[i], "--verify") == 0) {
             verify = 1;
         } else if ((strcmp(argv[i], "-b") == 0 || strcmp(argv[i], "--blocksize") == 0) 
@@ -4726,18 +5239,18 @@ int main(int argc, char *argv[]) {
     }
     
     if (list_only) {
-        list_devices_cli();
+        int result = list_devices_cli();
         if (app.log_file) fclose(app.log_file);
-        return 0;
+        return result;
     }
     
 #ifdef CLI_MODE
     cli_mode = 1;
-#endif
-    
+#else
     if (image_file && device_file) {
         cli_mode = 1;
     }
+#endif
 
     if (status_file && app.is_root) {
         if (strlen(status_file) >= sizeof(status_file_path) ||
@@ -4756,6 +5269,14 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "Error: Image and device must be specified in CLI mode.\n");
             fprintf(stderr, "Use -h for help.\n");
             if (app.log_file) fclose(app.log_file);
+            return 1;
+        }
+        if (!disk_writes_supported()) {
+            fprintf(stderr, "Error: Disk-writing backend unavailable on %s.\n", get_os_name(app.os));
+            return 1;
+        }
+        if (force_windows && !windows_mode_supported()) {
+            fprintf(stderr, "Error: Windows installer USB mode requires Linux.\n");
             return 1;
         }
         
@@ -4785,9 +5306,18 @@ int main(int argc, char *argv[]) {
             "Warning: Running without root privileges. Some devices may not be accessible.\n");
     }
     
-    gtk_init(&argc, &argv);
+    gtk_disable_setlocale();
+    if (!gtk_init_check(NULL, NULL)) {
+        fprintf(stderr, "Cannot open the graphical display. Use --cli with an image and device, or --list.\n");
+        pthread_mutex_destroy(&app.mutex);
+        return 1;
+    }
     create_gui();
+    if (image_file) queue_image_probe(image_file);
+    g_timeout_add(200, gui_signal_poll, NULL);
     gtk_main();
+    if (app.image_cancellable) g_cancellable_cancel(app.image_cancellable);
+    g_clear_object(&app.image_cancellable);
 #else
     print_usage(argv[0]);
 #endif

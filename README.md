@@ -2,280 +2,215 @@
 <p align="center"><strong>Portable by standard. Break a leg!</strong></p>
 
 <p align="center">
-  A cross-platform disk image writer for Unix and Unix-like systems, with both GTK GUI and CLI modes.
+  A fast, small disk image writer for Unix and Unix-like systems, with a GTK3 GUI and a standalone command-line interface.
 </p>
 
-UnixImage is a straightforward image writer built in C for people who want a native-feeling tool instead of a giant kitchen-sink app.
+[![Build and test](https://github.com/RobertFlexx/UnixImage/actions/workflows/build-release.yml/badge.svg)](https://github.com/RobertFlexx/UnixImage/actions/workflows/build-release.yml)
 
-It is designed to write disk images to removable media with a GUI when GTK3 is available, while still supporting a CLI-only build for lean systems and minimal environments.
+UnixImage writes bootable disk images to USB drives, SD cards and other supported whole disks. It is built in C, keeps memory usage bounded, and supports writing images without extracting compressed files to temporary storage.
 
-## What it does
+## Quick install
 
-* Writes disk images to target devices
-* Supports both GUI and CLI builds
-* Detects many common disk image formats
-* Handles several compressed image formats
-* Includes optional verification after writing
-* Includes sync-write support
-* Exposes block size, partition, and bootable options in the GUI
-* Ships with desktop integration assets and an install script
-
-## Project layout (just so ya know)
-
-* `uniximage.c` - main source file
-* `install.sh` - install helper that builds and installs the app
-* `uniximage.desktop` - desktop entry
-* `uniximage.svg` - scalable app icon
-* `uniximage.png` - 256x256 icon
-* `uniximage-128.png` - 128x128 icon
-* `uniximage-48.png` - 48x48 icon
-* `LICENSE` - GPLv3
-* `README.md` - this file
-
-## Platform status (tested vs untested)
-
-### Tested
-
-* Linux
-* FreeBSD
-
-### Implemented in source
-
-* Linux
-* macOS
-* FreeBSD
-* DragonFly BSD
-
-### Experimental or not fully verified
-
-* OpenBSD
-* NetBSD
-* Solaris / illumos
-* AIX
-* HP-UX
-* Other Unix-like targets may compile or partially work, but are not guaranteed
-
-## Supported image formats
-
-### Disk images
-
-* ISO
-* IMG
-* RAW
-* DMG
-* VHD
-* VHDX
-* VDI
-* VMDK
-* QCOW
-* QCOW2
-* WIM
-* SWM
-
-### Compressed images
-
-* XZ
-* GZ
-* BZ2
-* ZSTD
-* LZ4
-* ZIP
-
-## Dependencies
-
-GUI mode requires GTK3.
-
-CLI mode requires a C99 compiler, libc, and pthreads. The installer probes compiler,
-thread, and clock linker flags; older systems may also need librt. GUI builds need
-GTK3 development files and pkg-config (or pkgconf).
-
-Graphical disk writes use sudo with a built-in GTK password dialog on non-Linux
-systems. Linux prefers pkexec when available and otherwise uses sudo. CLI writes
-use sudo or doas (with pkexec as a Linux fallback). The user must be authorized by
-the selected privilege tool; no privilege tool is needed when already root.
-
-## Building
-
-### GUI build
-
-```bash
-cc -o uniximage uniximage.c $(pkg-config --cflags --libs gtk+-3.0) -lpthread
-```
-
-### CLI-only build
-
-```bash
-cc -o uniximage uniximage.c -DCLI_MODE -lpthread
-```
-
-## Build examples
-
-### Debian / Ubuntu
-
-```bash
-apt install build-essential libgtk-3-dev pkg-config
-cc -o uniximage uniximage.c $(pkg-config --cflags --libs gtk+-3.0) -lpthread
-```
-
-### Fedora / RHEL
-
-```bash
-dnf install gcc gtk3-devel pkgconf-pkg-config
-cc -o uniximage uniximage.c $(pkg-config --cflags --libs gtk+-3.0) -lpthread
-```
-
-### Arch Linux
-
-```bash
-pacman -S base-devel gtk3 pkgconf
-cc -o uniximage uniximage.c $(pkg-config --cflags --libs gtk+-3.0) -lpthread
-```
-
-### FreeBSD
-
-```bash
-pkg install gtk3 pkgconf
-cc -o uniximage uniximage.c $(pkg-config --cflags --libs gtk+-3.0) -lpthread
-```
-
-### OpenBSD
-
-```bash
-pkg_add gtk+3 pkgconf
-cc -o uniximage uniximage.c $(pkg-config --cflags --libs gtk+-3.0) -lpthread
-```
-
-### NetBSD
-
-```bash
-pkgin install gtk3 pkgconf
-cc -o uniximage uniximage.c $(pkg-config --cflags --libs gtk+-3.0) -lpthread
-```
-
-### macOS
-
-```bash
-brew install gtk+3 pkg-config
-cc -o uniximage uniximage.c $(pkg-config --cflags --libs gtk+-3.0) -lpthread
-```
-
-## Install
-
-The POSIX `sh` installer builds the CLI and, when GTK3 is available, the GUI.
-Run it from any directory; Bash and GNU build utilities are not required. It
-builds in a private temporary directory, preserving existing binaries in the
-source tree, then installs under `/usr/local`. If the destination needs root
-access, only the installation step runs through sudo (or doas), which can prompt
-in the terminal.
+Install from the latest source on the main branch:
 
 ```sh
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/RobertFlexx/UnixImage/main/install.sh | sh
 ```
 
-A writable prefix needs no root access:
+The installer builds with your native compiler, enables GTK3 when its development files are available, and installs both `uniximage` and `uniximage-cli`. It prompts for administrator privileges only if the installation directory requires them.
+
+Install without administrator access:
 
 ```sh
-INSTALL_PREFIX="$HOME/.local" ./install.sh
+curl -fsSL https://raw.githubusercontent.com/RobertFlexx/UnixImage/main/install.sh | sh -s -- --prefix "$HOME/.local"
 ```
 
-Build controls and package staging:
+Install the GTK GUI explicitly, or install just the CLI:
 
 ```sh
-GUI=no ./install.sh                          # CLI only
-GUI=yes ./install.sh                         # require GTK3; fail if unavailable
+./install.sh --gui
+./install.sh --cli-only
+```
+
+After a tagged release has been published, its standalone installer is available at:
+
+```sh
+curl -fsSL https://github.com/RobertFlexx/UnixImage/releases/latest/download/install.sh | sh
+```
+
+The release installer fetches the source for that tag. You can also specify a tag or commit with `--ref` or the `UNIXIMAGE_REF` environment variable. Source and platform-specific binary archives are on the [Releases page](https://github.com/RobertFlexx/UnixImage/releases).
+
+### Dependencies
+
+The CLI requires a C compiler with C11 atomics, POSIX threads and 64-bit file offsets. The GUI also requires GTK3 and pkg-config/pkgconf. Install the relevant development packages before running the installer if you want the GUI.
+
+| System | GUI build dependencies |
+| --- | --- |
+| macOS | `xcode-select --install` if needed, then `brew install gtk+3 pkgconf` |
+| Debian / Ubuntu | `sudo apt install build-essential libgtk-3-dev pkg-config` |
+| Fedora / RHEL | `sudo dnf install gcc gtk3-devel pkgconf-pkg-config` |
+| Arch Linux | `sudo pacman -S base-devel gtk3 pkgconf` |
+| Alpine Linux | `apk add build-base gtk+3.0-dev pkgconf` |
+| FreeBSD / DragonFly BSD | `pkg install gtk3 pkgconf` |
+| OpenBSD | `pkg_add gtk+3 pkgconf` |
+| NetBSD | `pkgin install gtk3 pkgconf` |
+
+The installer accepts `GUI=auto` (default), `GUI=yes`, and `GUI=no`. Compiler flags and staging are also supported:
+
+```sh
 CC=clang CFLAGS="-O2" ./install.sh
+INSTALL_PREFIX="$HOME/.local" GUI=no ./install.sh
 INSTALL_PREFIX=/usr DESTDIR="$PWD/stage" ./install.sh
 ```
 
-`GUI=auto` is the default. `CC`, `CPPFLAGS`, `CFLAGS`, `LDFLAGS`, `LDLIBS`,
-`PKG_CONFIG`, and `TMPDIR` are honored. Use a compiler wrapper if a compiler path
-or individual flag contains spaces; compiler flag variables are split into shell
-words. `INSTALL_PREFIX` and `DESTDIR` must be absolute paths. On older Unix systems,
-select a compiler with C99 and POSIX interfaces (for example `CC=xlc_r` on AIX).
-The manual build commands above are examples for common GCC/Clang toolchains;
-use the installer to probe flags for other compilers.
+`CC`, `CPPFLAGS`, `CFLAGS`, `LDFLAGS`, `LDLIBS`, `PKG_CONFIG`, and `TMPDIR` are honored. Compiler flag variables are split into shell words. Use a compiler wrapper for compiler paths or individual flags containing spaces. The install prefix and staging directory must be absolute paths.
 
-The desktop entry runs the CLI in a terminal when GTK3 is unavailable. macOS can
-run the installed CLI or GTK executable directly; this installer does not create
-a native `.app` bundle. Portability of the installer does not change the platform
-status above: experimental device backends still need testing on their native OS.
+## Building from source
 
-Regression checks (no root access or disk writes):
+On GCC and Clang toolchains:
 
 ```sh
-python3 -m unittest discover -s tests -v
-```
-
-## Troubleshooting
-
-### The app closes when clicking "Browse"
-
-The GUI's file chooser is GTK3's built-in `GtkFileChooser`, which needs a working
-gdk-pixbuf image-loader setup on the system. If gdk-pixbuf's loaders are broken or
-incomplete (for example the SVG loader fails with `Unsupported image format`), GTK3
-aborts with an assertion from `gtkiconhelper.c` and the whole app closes.
-
-Fix the system gdk-pixbuf stack instead. Reinstall the gdk-pixbuf base package and
-the SVG loader (librsvg) of your distribution with real package names:
-
-* Debian / Ubuntu: `sudo apt install --reinstall librsvg2-common libgdk-pixbuf-2.0-0`
-* Fedora / RHEL: `sudo dnf reinstall gdk-pixbuf2 librsvg2` (on Fedora 42+ the SVG
-  loader is a separate `rsvg-pixbuf-loader` package)
-* openSUSE: `sudo zypper install --force gdk-pixbuf gdk-pixbuf-loader-rsvg librsvg`
-* Arch Linux: `sudo pacman -S gdk-pixbuf2 librsvg` (if your mirror tracks the newer
-  loader split, also/use `librsvg-pixbuf-loader`)
-* Gentoo: `sudo emerge -1 x11-libs/gdk-pixbuf gnome-base/librsvg`
-* Alpine: `sudo apk fix gdk-pixbuf librsvg gdk-pixbuf-loaders`
-* Void Linux: `sudo xbps-reconfigure -f gdk-pixbuf librsvg`
-* Slackware: `sudo slackpkg reinstall gdk-pixbuf2 librsvg`
-* CRUX: `sudo prt-get reinstall gdk-pixbuf librsvg`
-* FreeBSD: `sudo pkg install -f gdk-pixbuf2 librsvg2`
-* NetBSD: `sudo pkgin reinstall gdk-pixbuf librsvg`
-* OpenBSD: `doas pkg_add gdk-pixbuf librsvg`
-
-Most package managers run `gdk-pixbuf-query-loaders --update-cache` automatically as
-a package trigger. On systems that do not (e.g. CRUX, or a manual build), run it by
-hand after reinstalling:
-
-```bash
-gdk-pixbuf-query-loaders --update-cache
-```
-
-If SVG still fails to load after reinstalling, rebuild the cache by hand and make
-sure `libpixbufloader-svg.so` exists under your
-`/usr/lib*/gdk-pixbuf-2.0/*/loaders/` directory.
-
-Notes:
-
-* Zenity is **not** a dependency of this app and does not fix this crash. It only
-  *appears* to work because modern zenity is a GTK4/libadwaita app that renders
-  icons via librsvg directly, bypassing gdk-pixbuf.
-* If your distribution ships a GTK4 version of zenity, it can be used as a plain
-  file-selection tool (`zenity --file-selection`), but the GUI's Browse button
-  still relies on GTK3 and thus on a repaired gdk-pixbuf.
-
-## Usage
-
-### GUI
-
-```bash
+make
 ./uniximage
 ```
 
-### CLI
+Or build either executable directly:
 
-```bash
-sudo ./uniximage -i image.iso -d /dev/sdX
-sudo ./uniximage -i image.iso -d /dev/sdX -V -y
-sudo ./uniximage --list
+```sh
+cc -O2 -o uniximage uniximage.c $(pkg-config --cflags --libs gtk+-3.0) -pthread
+cc -O2 -DCLI_MODE -o uniximage-cli uniximage.c -pthread
 ```
 
-## Notes
+`make cli` builds the command-line executable without GTK. The POSIX shell installer probes compiler, thread and clock linker options for Unix systems that use different flags.
 
-* Root privileges are generally required for writing directly to block devices
-* GTK3 is optional, not mandatory
-* Linux and FreeBSD are the currently tested targets
-* Other targets should be treated as experimental until verified
+### macOS
+
+Install GTK3 with Homebrew and compile from a regular terminal:
+
+```sh
+brew install gtk+3 pkgconf
+make
+./uniximage
+```
+
+The macOS backend discovers external physical disks using Disk Utility metadata and writes through the faster raw `/dev/rdiskN` interface. Both `/dev/diskN` and `/dev/rdiskN` are accepted by the CLI. Internal disks are excluded from macOS discovery, and mounted system/APFS backing disks are protected.
+
+The GUI installer also creates a Finder-launchable `UnixImage.app` under the install prefix's `share/applications` directory. For the standard prefix, launch it with:
+
+```sh
+open /usr/local/share/applications/UnixImage.app
+```
+
+## Using UnixImage
+
+### GUI
+
+Run `uniximage` as your regular desktop user. Browse for an image or paste its path into the image field and press Enter. Device discovery and image inspection run in the background. Select the destination, choose whether to verify, and confirm the write.
+
+The GUI displays a GTK password prompt through sudo when administrator authentication is needed. Linux also supports a polkit/pkexec fallback. The elevated writer reports progress and can be cancelled from the regular GUI. Running the entire graphical application as root is unnecessary.
+
+### CLI
+
+List drives before selecting the target:
+
+```sh
+uniximage-cli --list
+```
+
+On Linux, replace the example device with the exact whole disk you intend to erase:
+
+```sh
+uniximage-cli -i image.iso -d /dev/sdX
+uniximage-cli -i image.img.xz -d /dev/sdX -V
+```
+
+On macOS, use the external disk number from the list:
+
+```sh
+uniximage-cli -i image.iso -d /dev/diskN -V
+```
+
+The CLI requests elevation with sudo or doas when necessary, and asks for explicit confirmation before writing. Use `-y` only in automated jobs where the intended destination has already been confirmed.
+
+Common options:
+
+| Option | Behavior |
+| --- | --- |
+| `-V`, `--verify` | Read the written raw image back and compare its bytes |
+| `-b N`, `--blocksize N` | I/O block size in bytes, from 512 to 64 MiB |
+| `--extra-flush` | Periodic device flushes during writing |
+| `--raw` | Force a raw disk-image write |
+| `--windows` | Force Windows installer USB mode on Linux |
+| `--partition auto\|mbr\|gpt` | Partition scheme for Windows installer mode |
+| `-h`, `--help` | All command options |
+
+## Image formats
+
+| Format | Support |
+| --- | --- |
+| ISO, IMG, RAW | Raw sector-by-sector writes |
+| XZ, GZ, BZ2, Zstandard, LZ4 | Streaming decompression and raw writes |
+| Windows installer ISO | FAT32 installer creation on Linux with optional large-WIM splitting |
+| DMG, VHD/VHDX, VDI, VMDK, QCOW/QCOW2, ZIP, WIM/SWM | Recognized containers that require conversion before raw writing |
+
+Compressed inputs require the corresponding decompressor. For example, on macOS install XZ, Zstandard and LZ4 with `brew install xz zstd lz4`. When installed by Homebrew under the regular user's ownership, these decompressors run with the invoking user's privileges through sudo.
+
+Windows installer mode requires Linux system tools including `parted`, `mkfs.vfat`, `mount`, `umount` and `losetup`. Install `wimlib-imagex` or the distribution's wimtools package to split installation WIMs larger than the FAT32 file-size limit. The installer mode validates the copied boot and installation files. Raw Windows ISO copying may produce media that cannot boot.
+
+## Performance and safety
+
+- The raw writer reads or decompresses the next aligned chunk while the current chunk is being written. The default block size is 8 MiB.
+- The final partial sector is padded with zeros. Expanded compressed data is checked against actual device capacity.
+- Device-specific I/O limits and cache-flush operations are used where available. Extra periodic flushes are optional.
+- Verification retains the opened target and compares the written bytes, including final-sector padding.
+- The selected image and disk are checked again after elevation and before destructive operations. Mounted system disks and active swap devices are protected where the OS provides the necessary discovery interfaces.
+- Cancelling stops the transfer and flushes any partial write before releasing the target.
+
+Writing an image erases the selected destination. Verify its identity and capacity before confirming.
+
+## Platform support
+
+| Host | Disk backend | Build automation |
+| --- | --- | --- |
+| Linux | Raw block devices, mount and swap discovery, Windows installer mode | x86_64 and AArch64 |
+| macOS | External physical raw disks, APFS-aware protection | Intel and Apple Silicon |
+| FreeBSD | GEOM devices and mount discovery | x86_64 |
+| OpenBSD | Raw whole-disk devices and disklabels | x86_64 |
+| NetBSD | Raw whole-disk devices, disk geometry and wedges | x86_64 |
+| DragonFly BSD | Native disk slice geometry and mount discovery | x86_64 |
+
+Previous versions were tested on Linux and FreeBSD. The build and regression workflow exercises Linux, macOS and the listed BSDs. Physical drive behavior depends on the OS, driver and media; automated tests use regular temporary files instead of erasing disks.
+
+Solaris/illumos and other Unix environments are experimental. Device listing may be available. Disk writes require an OS-specific backend that can check disk geometry, mounts and system-disk protection. Native Windows disk writing is outside the Unix backend.
+
+## Releases and development
+
+The [build and release workflow](.github/workflows/build-release.yml) builds the GUI and CLI, runs portability and streaming regressions, and packages each supported target. A pushed version tag matching `v*` publishes the binary archives, source archive, standalone installer and SHA-256 checksums after all builds pass.
+
+To publish a new version after updating the source version:
+
+```sh
+git tag v2.5.0
+git push origin v2.5.0
+```
+
+Binary archives contain the GTK and CLI executables, documentation, and desktop entry. macOS archives also include the application bundle. The GUI needs compatible GTK3 runtime libraries on the target system. The source installer is available for other architectures and OS versions.
+
+Run the regression suite locally:
+
+```sh
+make test
+```
+
+GUI tests require a display, or `xvfb-run -a make test` on X11 systems. No test writes to a physical device. The test suite covers the installer, authentication launch arguments, macOS metadata parsing, file selection, sector padding, compressed streams, cancellation and verification.
+
+## Troubleshooting
+
+- **GTK3 missing on macOS:** Install `gtk+3` using Homebrew. The package name `gtk+` refers to GTK2, so `pkg-config --modversion gtk+-3.0` must report GTK3 before compiling the GUI.
+- **Browse or image selection is slow:** UnixImage uses the native file chooser where GTK supports it and inspects selected files in a background task. You can also enter a local image path and press Enter.
+- **GTK file chooser crashes:** If GTK reports an image-loader or SVG assertion, reinstall the distribution's gdk-pixbuf and librsvg loader packages, then rebuild the loader cache if your package manager does not do so.
+- **No external disk displayed:** Connect the disk and refresh. On macOS, `diskutil list` should show an external physical drive. On other Unix hosts, you may need permission to query the drive.
+- **Authentication fails:** Ensure sudo is installed and the desktop user is allowed to use it. Linux can also use pkexec with an available polkit agent.
 
 ## License
 
@@ -283,4 +218,4 @@ GPLv3
 
 ## Prologue
 
-I understand, and im fully aware im highly completionist. I aim for posix standard philosophy for Unix!
+I aim for the POSIX philosophy for Unix!
