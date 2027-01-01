@@ -17,7 +17,7 @@ fi
 
 stage="$root/build/$target"
 mkdir -p "$stage" "$root/dist"
-GUI=yes DESTDIR="$stage" INSTALL_PREFIX=/usr/local /bin/sh ./install.sh
+GUI=${CI_GUI:-yes} DESTDIR="$stage" INSTALL_PREFIX=/usr/local /bin/sh ./install.sh
 "$stage/usr/local/bin/uniximage-cli" --version
 "$stage/usr/local/bin/uniximage" --version
 

@@ -187,6 +187,8 @@ Solaris/illumos and other Unix environments are experimental. Device listing may
 
 The [build and release workflow](.github/workflows/build-release.yml) builds the GUI and CLI, runs portability and streaming regressions, and packages each supported target. A pushed version tag matching `v*` publishes the binary archives, source archive, standalone installer and SHA-256 checksums after all builds pass.
 
+Routine Intel macOS checks build the CLI because Homebrew's GTK3 must be built from source on Intel. Tags and manual workflow runs build the full Intel GUI. The workflow caches Linux and Homebrew package downloads and prepared BSD build VMs to reduce repeated dependency downloads.
+
 To publish a new version after updating the source version:
 
 ```sh
