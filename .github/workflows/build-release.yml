@@ -78,8 +78,7 @@ jobs:
         with:
           release: '8.0'
           prepare: |
-            pkg_add -I gtk+3 pkgconf
-            pkg_add -I python%3.14 || pkg_add -I python%3.13
+            pkg_add -I gtk+3 python%3.13
           run: sh scripts/ci-build.sh openbsd-x86_64
       - name: NetBSD
         if: matrix.target == 'netbsd-x86_64'
@@ -89,9 +88,9 @@ jobs:
           prepare: |
             if command -v pkgin >/dev/null 2>&1; then
               pkgin -y update
-              pkgin -y install gtk3 pkgconf python313
+              pkgin -y install 'gtk3+' pkgconf python313
             else
-              pkg_add gtk3 pkgconf python313
+              pkg_add 'gtk3+' pkgconf python313
             fi
           run: |
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:$PATH"

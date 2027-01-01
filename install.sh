@@ -102,8 +102,8 @@ gtk_dependency_hint() {
     case "$platform" in
         Darwin) printf '  Install GTK3 with: brew install gtk+3 pkgconf\n' ;;
         FreeBSD|DragonFly) printf '  Install GTK3 with: pkg install gtk3 pkgconf\n' ;;
-        OpenBSD) printf '  Install GTK3 with: pkg_add gtk+3 pkgconf\n' ;;
-        NetBSD) printf '  Install GTK3 with: pkgin install gtk3 pkgconf\n' ;;
+        OpenBSD) printf '  Install GTK3 with: pkg_add gtk+3\n' ;;
+        NetBSD) printf '  Install GTK3 with: pkgin install gtk3+ pkgconf\n' ;;
         Linux)
             if command -v apt-get >/dev/null 2>&1; then printf '  Install GTK3 with: sudo apt install libgtk-3-dev pkg-config\n'
             elif command -v dnf >/dev/null 2>&1; then printf '  Install GTK3 with: sudo dnf install gtk3-devel pkgconf-pkg-config\n'

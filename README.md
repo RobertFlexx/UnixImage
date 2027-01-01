@@ -52,8 +52,8 @@ The CLI requires a C compiler with C11 atomics, POSIX threads and 64-bit file of
 | Arch Linux | `sudo pacman -S base-devel gtk3 pkgconf` |
 | Alpine Linux | `apk add build-base gtk+3.0-dev pkgconf` |
 | FreeBSD / DragonFly BSD | `pkg install gtk3 pkgconf` |
-| OpenBSD | `pkg_add gtk+3 pkgconf` |
-| NetBSD | `pkgin install gtk3 pkgconf` |
+| OpenBSD | `pkg_add gtk+3` |
+| NetBSD | `pkgin install gtk3+ pkgconf` |
 
 The installer accepts `GUI=auto` (default), `GUI=yes`, and `GUI=no`. Compiler flags and staging are also supported:
 

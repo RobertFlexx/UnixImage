@@ -211,7 +211,8 @@ printf '%s\\n' "$@" > "$ARG_LOG"
 printf '%s\\n' writer-complete
 exit "${WRITER_EXIT:-0}"
 ''')
-        env = dict(self.env, PATH=str(fake_bin),
+        # On BSD /bin/sh, printf may be an external base-system utility.
+        env = dict(self.env, PATH=str(fake_bin) + ':/bin:/usr/bin',
                    HELPER_LOG=str(self.base / 'helper.log'), ARG_LOG=str(self.base / 'args.log'))
         result = run([str(binary), str(writer), str(fake_sudo)], env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
