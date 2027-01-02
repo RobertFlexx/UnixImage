@@ -11,10 +11,10 @@ UnixImage writes bootable disk images to USB drives, SD cards and other supporte
 
 ## Quick install
 
-Install from the latest source on the main branch:
+Install the latest stable release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/RobertFlexx/UnixImage/main/install.sh | sh
+curl -fsSL https://github.com/RobertFlexx/UnixImage/releases/latest/download/install.sh | sh
 ```
 
 The installer builds with your native compiler, enables GTK3 when its development files are available, and installs both `uniximage` and `uniximage-cli`. It prompts for administrator privileges only if the installation directory requires them.
@@ -22,7 +22,7 @@ The installer builds with your native compiler, enables GTK3 when its developmen
 Install without administrator access:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/RobertFlexx/UnixImage/main/install.sh | sh -s -- --prefix "$HOME/.local"
+curl -fsSL https://github.com/RobertFlexx/UnixImage/releases/latest/download/install.sh | sh -s -- --prefix "$HOME/.local"
 ```
 
 Install the GTK GUI explicitly, or install just the CLI:
@@ -35,18 +35,20 @@ Install the GTK GUI explicitly, or install just the CLI:
 To install the optional Windows ISO utilities along with UnixImage:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/RobertFlexx/UnixImage/main/install.sh | sh -s -- --windows-tools
+curl -fsSL https://github.com/RobertFlexx/UnixImage/releases/latest/download/install.sh | sh -s -- --windows-tools
 ```
 
-The installer uses the local package manager for 7-Zip, mtools and wimlib. On systems without a packaged WIM utility, it can build the checksum-pinned upstream release.
+The installer uses the local package manager for 7-Zip, mtools and wimlib. On systems without a packaged WIM utility, it can build the checksum-pinned upstream release. On NetBSD it installs the full [7-zip package](https://cdn.netbsd.org/pub/pkgsrc/current/pkgsrc/archivers/7-zip/index.html), which provides the `7zz` ISO/UDF reader.
 
-After a tagged release has been published, its standalone installer is available at:
+The latest development source is also available:
 
 ```sh
-curl -fsSL https://github.com/RobertFlexx/UnixImage/releases/latest/download/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/RobertFlexx/UnixImage/main/install.sh | sh
 ```
 
 The release installer fetches the source for that tag. You can also specify a tag or commit with `--ref` or the `UNIXIMAGE_REF` environment variable. Source and platform-specific binary archives are on the [Releases page](https://github.com/RobertFlexx/UnixImage/releases).
+
+The binary archives contain an installation tree for `/usr/local`. Download the archive matching your OS and processor, verify its SHA-256 against `SHA256SUMS`, and extract it into `/usr/local` with the necessary installation privileges. The Intel macOS archive includes its Quartz GTK3 runtime at `/usr/local/lib/uniximage-gtk`. On other hosts, install the system GTK3 runtime to use the packaged GUI. Windows installer creation also requires the media utilities described above.
 
 ### Dependencies
 
@@ -215,7 +217,7 @@ Solaris/illumos and other Unix environments are experimental. Device listing may
 
 The [build and release workflow](.github/workflows/build-release.yml) builds the GUI and CLI, runs portability and streaming regressions, and packages each supported target. A pushed version tag matching `v*` publishes the binary archives, source archive, standalone installer and SHA-256 checksums after all builds pass.
 
-Intel macOS checks use conda-forge's prebuilt Quartz GTK3 packages and cached native FAT/WIM tools. Linux caches package downloads and refreshes indexes when needed. Apple Silicon caches Homebrew downloads, and the BSD jobs cache prepared VMs. The NetBSD prepare script installs the matching, checksum-verified X11 sets required by GTK. [NetBSD installation sets](https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.0/amd64/INSTALL.html) · [VMActions caching](https://github.com/vmactions/netbsd-vm#10-cache-the-vm-image-after-prepare)
+Intel macOS checks use conda-forge's prebuilt Quartz GTK3 packages and cached native FAT/WIM tools. Linux caches package downloads and refreshes indexes when needed. Apple Silicon caches Homebrew downloads, and the BSD jobs cache prepared VMs. The NetBSD prepare script installs the matching, checksum-verified X11 sets required by GTK. OpenBSD CI retries failed package downloads through its official CDN mirrors. [NetBSD installation sets](https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.1/amd64/INSTALL.html) · [OpenBSD mirrors](https://www.openbsd.org/ftp.html) · [VMActions caching](https://github.com/vmactions/netbsd-vm#10-cache-the-vm-image-after-prepare)
 
 To publish a new version after updating the source version:
 

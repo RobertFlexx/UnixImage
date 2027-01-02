@@ -110,7 +110,9 @@ jobs:
             -c conda-forge --strict-channel-priority gtk3=3.24.* pkg-config
             glib zlib expat freetype libintl-devel liblzma-devel 7zip conda-pack
           init-shell: none
-          cache-environment: true
+          # conda-pack needs the original extracted package metadata. Recreate
+          # the environment from cached downloads before packaging it.
+          cache-environment: false
           cache-downloads: true
       - name: Cache Intel filesystem tools
         if: matrix.target == 'macos-x86_64'
@@ -172,7 +174,10 @@ jobs:
           cache-after-prepare: true
           cache-after-prepare-key-suffix: deps-${{ hashFiles('scripts/build-windows-tools.sh') }}
           prepare: |
-            pkg_add -I gtk+3 python%3.13 7zip mtools gmake curl
+            set -- gtk+3 python%3.13 7zip mtools gmake curl
+            pkg_add -I "$@" ||
+              PKG_PATH=https://cloudflare.cdn.openbsd.org/%m pkg_add -I "$@" ||
+              PKG_PATH=https://mirror.leaseweb.com/%m pkg_add -I "$@" || exit 1
             WINDOWS_TOOLS_PREFIX=/usr/local sh scripts/build-windows-tools.sh
           run: sh scripts/ci-build.sh openbsd-x86_64
       - name: NetBSD

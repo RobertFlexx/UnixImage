@@ -32,7 +32,9 @@ if [ -n "$mirrors" ]; then
     printf '%s\n' "${mirrors%%;*}" > /usr/pkg/etc/pkgin/repositories.conf
 fi
 pkgin -y update
-if ! pkgin -y install 'gtk3+' pkgconf python313 p7zip mtools wimlib; then
+# pkgsrc's default p7zip build links 7z to the limited 7za executable.
+# The modern 7-zip package provides 7zz with ISO and UDF support.
+if ! pkgin -y install 'gtk3+' pkgconf python313 7-zip mtools wimlib; then
     [ ! -f /var/db/pkgin/pkg_install-err.log ] || cat /var/db/pkgin/pkg_install-err.log >&2
     exit 1
 fi

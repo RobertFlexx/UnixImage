@@ -23,7 +23,7 @@ if [ "$target" = macos-x86_64 ] && [ -n "${CONDA_PREFIX:-}" ]; then
     GUI_LDFLAGS='-Wl,-headerpad_max_install_names -Wl,-rpath,@executable_path/../lib/uniximage-gtk/lib -Wl,-rpath,@executable_path/../../../../../lib/uniximage-gtk/lib'
     export GUI_LDFLAGS
 fi
-GUI=yes DESTDIR="$stage" INSTALL_PREFIX=/usr/local /bin/sh ./install.sh
+GUI=yes DESTDIR="$stage" INSTALL_PREFIX=/usr/local /bin/sh ./install.sh --windows-tools
 "$stage/usr/local/bin/uniximage-cli" --version
 "$stage/usr/local/bin/uniximage" --version
 
@@ -55,5 +55,6 @@ fi
 if [ "$target" = macos-x86_64 ] && [ -n "${CONDA_PREFIX:-}" ]; then
     sh scripts/ci-pack-intel-runtime.sh "$stage/usr/local"
 fi
-cp README.md LICENSE "$stage/usr/local/"
+mkdir -p "$stage/usr/local/share/doc/uniximage"
+cp README.md LICENSE "$stage/usr/local/share/doc/uniximage/"
 tar -czf "$root/dist/uniximage-$target.tar.gz" -C "$stage/usr/local" .

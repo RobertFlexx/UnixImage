@@ -4551,7 +4551,11 @@ static int prompt_password(const char *prompt) {
     GtkWidget *dialog = gtk_dialog_new_with_buttons(
         "UnixImage — Administrator authentication", NULL, GTK_DIALOG_MODAL,
         "_Cancel", GTK_RESPONSE_CANCEL, "_Authenticate", GTK_RESPONSE_OK, NULL);
-    gtk_window_set_position(GTK_WINDOW(dialog), GTK_WIN_POS_CENTER);
+#if GTK_CHECK_VERSION(3, 22, 0)
+    GdkDisplay *display = gdk_display_get_default();
+    if (display && gdk_display_get_n_monitors(display) > 0)
+#endif
+        gtk_window_set_position(GTK_WINDOW(dialog), GTK_WIN_POS_CENTER);
     gtk_window_set_keep_above(GTK_WINDOW(dialog), TRUE);
     gtk_window_set_default_size(GTK_WINDOW(dialog), 380, -1);
     gtk_window_set_resizable(GTK_WINDOW(dialog), FALSE);
@@ -5106,7 +5110,6 @@ void create_gui(void) {
     app.window = gui_application ? gtk_application_window_new(gui_application) : gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app.window), "UnixImage");
     gtk_window_set_default_size(GTK_WINDOW(app.window), 690, 510);
-    gtk_window_set_position(GTK_WINDOW(app.window), GTK_WIN_POS_CENTER);
     gtk_window_set_icon_name(GTK_WINDOW(app.window), "drive-removable-media");
     gtk_container_set_border_width(GTK_CONTAINER(app.window), 18);
     g_signal_connect(app.window, "delete-event", G_CALLBACK(on_window_delete), NULL);

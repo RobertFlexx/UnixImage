@@ -107,8 +107,13 @@ if [ -z "$SOURCE_DIR" ]; then
 fi
 
 windows_tools_present() {
-    (command -v 7zz >/dev/null 2>&1 || command -v 7z >/dev/null 2>&1) &&
-        command -v mformat >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1 &&
+    # NetBSD's standard p7zip package provides 7za under the name 7z.
+    # Install the full ISO/UDF reader (7zz) from its modern 7-zip package.
+    if ! command -v 7zz >/dev/null 2>&1; then
+        [ "$platform" != NetBSD ] && command -v 7z >/dev/null 2>&1 || return 1
+    fi
+    command -v mformat >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1 &&
+        command -v mdir >/dev/null 2>&1 &&
         command -v wimlib-imagex >/dev/null 2>&1
 }
 
@@ -152,8 +157,8 @@ if [ "$WINDOWS_TOOLS" = yes ]; then
                 run_admin pkg_add -I 7zip mtools gmake
                 build_missing_windows_tools ;;
             NetBSD)
-                if command -v pkgin >/dev/null 2>&1; then run_admin "$(command -v pkgin)" -y install p7zip mtools wimlib
-                else run_admin pkg_add p7zip mtools wimlib
+                if command -v pkgin >/dev/null 2>&1; then run_admin "$(command -v pkgin)" -y install 7-zip mtools wimlib
+                else run_admin pkg_add 7-zip mtools wimlib
                 fi ;;
             Linux)
                 if command -v apt-get >/dev/null 2>&1; then
