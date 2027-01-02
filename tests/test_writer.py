@@ -48,6 +48,79 @@ class WriterTests(unittest.TestCase):
         self.run_harness('capture')
         self.run_harness('macos')
 
+    def test_device_removability_with_conflicting_and_missing_evidence(self):
+        self.run_harness('removability')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux sysfs metadata')
+    def test_linux_device_topology_and_optional_udev_metadata(self):
+        sysfs = self.base / 'sys'
+        devices = sysfs / 'devices'
+        blocks = sysfs / 'block'
+        udev = self.base / 'udev'
+        for directory in (devices, blocks, udev):
+            directory.mkdir(parents=True)
+
+        def node(parent, name, subsystem=None, **attributes):
+            path = parent / name
+            path.mkdir(parents=True)
+            if subsystem:
+                (path / 'subsystem').symlink_to(sysfs / 'bus' / subsystem)
+            for key, value in attributes.items():
+                (path / key).write_text(value + '\n')
+            return path
+
+        def disk(name, parent, removable, expected, properties=()):
+            block = node(parent / 'block', name, 'block')
+            if removable is not None:
+                (block / 'removable').write_text(removable + '\n')
+            (blocks / name).symlink_to(block)
+            if properties:
+                number = f'8:{len(list(blocks.iterdir()))}'
+                (block / 'dev').write_text(number + '\n')
+                (udev / f'b{number}').write_text('\n'.join(f'E:{prop}' for prop in properties) + '\n')
+            with self.subTest(disk=name):
+                result = self.run_harness('linux-removability', sysfs, udev, name)
+                self.assertEqual(result.split('|', 1)[0], expected, result)
+            return block
+
+        pci = node(devices, '0000:00:14.0', 'pci', removable='fixed')
+        usb = node(pci, 'usb1', 'usb', removable='fixed')
+        external = node(usb, '1-1', 'usb', removable='removable')
+        unknown_port = node(usb, '1-2', 'usb', removable='unknown')
+        internal = node(usb, '1-3', 'usb', removable='fixed')
+        hub_child = node(external, '1-1.1', 'usb', removable='fixed')
+        bridge = node(unknown_port, 'ata1', 'ata')
+        disk('sda', external, '0', 'Removable')
+        disk('sdb', bridge, '0', 'Likely removable')
+        disk('sdc', internal, '0', 'Fixed')
+        disk('sdd', internal, '1', 'Removable')
+        disk('sde', hub_child, '0', 'Removable')
+        disk('sdf', internal, '0', 'Likely removable', ('ID_DRIVE_FLASH_SD=1',))
+
+        nvme = node(pci, 'nvme0', 'nvme')
+        disk('nvme0n1', nvme, '0', 'Fixed', ('ID_BUS=usb',))
+        removable_pci = node(devices, '0000:00:1c.0', 'pci', removable='removable')
+        enclosed_pci = node(removable_pci, '0000:01:00.0', 'pci', removable='fixed')
+        disk('nvme1n1', node(enclosed_pci, 'nvme1', 'nvme'), '0', 'Removable')
+        disk('nvme2n1', node(devices, 'nvme2', 'nvme'), '0', 'Likely fixed')
+        ata = node(pci, 'ata2', 'ata')
+        disk('sdg', ata, '0', 'Likely fixed')
+        disk('mmcblk0', node(pci, 'mmc0:0001', 'mmc', type='SD'), '0', 'Removable')
+        disk('mmcblk1', node(pci, 'mmc1:0001', 'mmc', type='MMC'), '0', 'Likely fixed')
+
+        ambiguous = node(devices, 'scsi0', 'scsi')
+        lost_metadata = disk('sdh', ambiguous, None, 'Unknown')
+        disk('sdi', ambiguous, '0', 'Unknown')
+        disk('sdj', ambiguous, '0', 'Likely removable', ('ID_BUS=usb',))
+        disk('sdk', ambiguous, '0', 'Likely removable',
+             ('ID_BUS=scsi', 'ID_PATH=pci-0000:00:14.0-usbv3-0:1:1.0-scsi-0:0:0:0'))
+        disk('sdl', ambiguous, '0', 'Likely removable', ('ID_DRIVE_THUMB=1',))
+        disk('vda', node(devices, 'virtio0', 'virtio'), '0', 'Unknown', ('ID_BUS=usb',))
+        # A new scan uses current data after a device's media changes.
+        (lost_metadata / 'removable').write_text('1\n')
+        result = self.run_harness('linux-removability', sysfs, udev, 'sdh')
+        self.assertTrue(result.startswith('Removable|'), result)
+
     def test_iso_inspection_and_rejected_image_paths(self):
         iso = self.base / 'windows.ISO'
         with iso.open('wb') as file:

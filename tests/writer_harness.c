@@ -27,6 +27,10 @@ static int test_macos_metadata(void) {
     device_t dev = {0};
     if (parse_macos_disk_info(info, &dev) || dev.size != 61504880640ULL ||
         dev.sector_size != 4096 || dev.readonly || strcmp(dev.model, "Example USB")) return 2;
+    classify_device(&dev);
+    if (dev.removability != DEVICE_REMOVABLE ||
+        parse_macos_disk_info("Whole: Yes\nDevice Location: Internal\nVirtual: No\n", &dev) == 0 ||
+        parse_macos_disk_info("Whole: Yes\nDevice Location: External\nVirtual: Yes\n", &dev) == 0) return 4;
     const char listing[] =
         "/dev/disk0 (internal, physical):\n"
         "/dev/disk3 (synthesized):\n"
@@ -39,6 +43,93 @@ static int test_macos_metadata(void) {
         macos_mount_relationship(listing, "/dev/rdisk4", "/dev/disk40s1") != 0) return 3;
     return 0;
 }
+
+static int test_device_removability(void) {
+    const struct {
+        unsigned evidence;
+        const char *model;
+        device_removability_t expected;
+    } cases[] = {
+        {0, "Ordinary SCSI Disk", DEVICE_REMOVABILITY_UNKNOWN},
+        {0, "SanDisk SSD", DEVICE_REMOVABILITY_UNKNOWN},
+        {0, "Samsung Portable-SSD", DEVICE_LIKELY_REMOVABLE},
+        {0, "USB3.0_Flash_Drive", DEVICE_LIKELY_REMOVABLE},
+        {0, "embedded eMMC", DEVICE_LIKELY_FIXED},
+        {REMOVAL_EXTERNAL_TRANSPORT, "SATA SSD", DEVICE_LIKELY_REMOVABLE},
+        {REMOVAL_EXTERNAL_TRANSPORT | REMOVAL_FIXED_TRANSPORT, "NVMe SSD", DEVICE_LIKELY_REMOVABLE},
+        {REMOVAL_EXTERNAL_TRANSPORT | REMOVAL_FIXED_LOCATION, "USB Disk", DEVICE_FIXED},
+        {REMOVAL_FIXED_LOCATION | REMOVAL_MEDIA_FLAG, "Built-in Reader", DEVICE_REMOVABLE},
+        {REMOVAL_FIXED_LOCATION | REMOVAL_CARD_READER_HINT, "Card Reader", DEVICE_LIKELY_REMOVABLE},
+        {REMOVAL_FIXED_LOCATION, "SD Card Reader", DEVICE_LIKELY_REMOVABLE},
+        {REMOVAL_EXTERNAL_LOCATION, "Internal SSD", DEVICE_REMOVABLE},
+        {REMOVAL_FIXED_TRANSPORT, "NVMe SSD", DEVICE_LIKELY_FIXED},
+        {REMOVAL_FIXED_TRANSPORT, "Portable SSD", DEVICE_REMOVABILITY_UNKNOWN},
+        {REMOVAL_EXTERNAL_LOCATION | REMOVAL_FIXED_LOCATION, "Disk", DEVICE_REMOVABILITY_UNKNOWN},
+        {REMOVAL_SD_MEDIA, "SD card", DEVICE_REMOVABLE},
+        {REMOVAL_MMC_MEDIA, "MMC", DEVICE_LIKELY_FIXED},
+        {REMOVAL_BRIDGED_TRANSPORT, "Disk", DEVICE_LIKELY_REMOVABLE},
+        {REMOVAL_VIRTUAL_TRANSPORT, "USB Flash Drive", DEVICE_REMOVABILITY_UNKNOWN}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        device_t dev = {0};
+        dev.removal_evidence = cases[i].evidence;
+        snprintf(dev.model, sizeof(dev.model), "%s", cases[i].model);
+        classify_device(&dev);
+        if (dev.removability != cases[i].expected || !dev.removability_reason) {
+            fprintf(stderr, "%s: expected %s, got %s\n", cases[i].model,
+                    removability_name(cases[i].expected), removability_name(dev.removability));
+            return 1;
+        }
+    }
+
+    device_t disks[4] = {0};
+    snprintf(disks[0].name, sizeof(disks[0].name), "da1");
+    snprintf(disks[1].name, sizeof(disks[1].name), "da10");
+    snprintf(disks[2].name, sizeof(disks[2].name), "da2");
+    snprintf(disks[3].name, sizeof(disks[3].name), "sdda0");
+    char cam[] =
+        "scbus0 on ahcich0 bus 0:\n"
+        "<Native disk> at scbus0 target 0 lun 0 (pass0,da10)\n"
+        "scbus1 on umass-sim0 bus 0:\n"
+        "<Enclosure SSD> at scbus1 target 0 lun 0 (da1,pass1)\n"
+        "scbus2 on mps0 bus 0:\n"
+        "<SCSI Disk> at scbus2 target 0 lun 0 (da2,pass2)\n"
+        "scbus3 on sdhci0 bus 0:\n"
+        "<SDHC CARD 1.0> at scbus3 target 0 lun 0 (pass3,sdda0)\n";
+    parse_cam_removal_evidence(cam, disks, 4);
+    for (int i = 0; i < 4; ++i) classify_device(&disks[i]);
+    if (disks[0].removability != DEVICE_LIKELY_REMOVABLE || strcmp(disks[0].model, "Enclosure SSD") ||
+        disks[1].removability != DEVICE_LIKELY_FIXED || disks[2].removability != DEVICE_REMOVABILITY_UNKNOWN ||
+        disks[3].removability != DEVICE_REMOVABLE) return 2;
+
+    memset(disks, 0, sizeof(disks));
+    snprintf(disks[0].name, sizeof(disks[0].name), "sd1");
+    snprintf(disks[1].name, sizeof(disks[1].name), "sd10");
+    snprintf(disks[2].name, sizeof(disks[2].name), "sd2");
+    snprintf(disks[3].name, sizeof(disks[3].name), "ld0");
+    char tree[] =
+        "mainbus0\n  pci0\n    xhci0\n      usb0\n        uhub0\n          umass0\n"
+        "            scsibus0\n              sd1\n    ahci0\n      scsibus1\n        sd10\n"
+        "    mpt0\n      scsibus2\n        sd2\n    virtio0\n      ld0\n";
+    parse_netbsd_removal_evidence(tree, disks, 4);
+    for (int i = 0; i < 4; ++i) classify_device(&disks[i]);
+    if (disks[0].removability != DEVICE_LIKELY_REMOVABLE || disks[1].removability != DEVICE_LIKELY_FIXED ||
+        disks[2].removability != DEVICE_REMOVABILITY_UNKNOWN ||
+        disks[3].removability != DEVICE_REMOVABILITY_UNKNOWN ||
+        !(disks[3].removal_evidence & REMOVAL_VIRTUAL_TRANSPORT)) return 3;
+    return 0;
+}
+
+#if defined(__linux__)
+static int test_linux_removability(const char *sysfs, const char *udev, const char *name) {
+    device_t dev = {0};
+    snprintf(dev.name, sizeof(dev.name), "%s", name);
+    linux_removal_evidence(sysfs, udev, &dev);
+    classify_device(&dev);
+    printf("%s|%s|%s\n", removability_name(dev.removability), dev.bus, dev.removability_reason);
+    return 0;
+}
+#endif
 
 static int test_inspect(const char *path) {
     image_info_t info;
@@ -178,6 +269,11 @@ int main(int argc, char **argv) {
     atomic_init(&app.ctx.cancelled, 0);
     if (argc == 2 && !strcmp(argv[1], "capture")) return test_capture();
     if (argc == 2 && !strcmp(argv[1], "macos")) return test_macos_metadata();
+    if (argc == 2 && !strcmp(argv[1], "removability")) return test_device_removability();
+#if defined(__linux__)
+    if (argc == 5 && !strcmp(argv[1], "linux-removability"))
+        return test_linux_removability(argv[2], argv[3], argv[4]);
+#endif
     if (argc == 2 && !strcmp(argv[1], "stop-reader")) return test_stop_reader();
     if (argc == 3 && !strcmp(argv[1], "inspect")) return test_inspect(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "cancel")) return test_cancellation_channel(argv[2]);

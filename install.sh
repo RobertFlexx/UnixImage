@@ -337,7 +337,7 @@ if [ "$platform" = Darwin ] && [ "$GUI_BUILT" -eq 1 ]; then
     cp "$build_dir/uniximage-cli" "$bundle/Contents/MacOS/uniximage-cli"
     chmod 755 "$bundle/Contents/MacOS/UnixImage" "$bundle/Contents/MacOS/uniximage-cli"
     bundle_version=$("$build_dir/uniximage-cli" --version | sed -n '1s/^UnixImage v//p')
-    case "$bundle_version" in ''|*[!0-9.]*) bundle_version=2.6.0 ;; esac
+    case "$bundle_version" in ''|*[!0-9.]*) bundle_version=2.7.0 ;; esac
     cat > "$bundle/Contents/Info.plist" <<EOF_PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

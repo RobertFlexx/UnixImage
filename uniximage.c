@@ -107,6 +107,7 @@
 #include <sys/disklabel.h>
 #include <sys/dkio.h>
 #include <sys/mount.h>
+#include <sys/scsiio.h>
 #include <sys/swap.h>
 #endif
 
@@ -135,7 +136,7 @@
 #endif
 
 #ifndef VERSION
-#define VERSION "2.6.0"
+#define VERSION "2.7.0"
 #endif
 #define PROGRAM_NAME "UnixImage"
 #define MAX_DEVICES 64
@@ -207,6 +208,28 @@ typedef enum {
     STATE_CANCELLED
 } write_state_t;
 
+typedef enum {
+    DEVICE_REMOVABILITY_UNKNOWN = 0,
+    DEVICE_REMOVABLE,
+    DEVICE_LIKELY_REMOVABLE,
+    DEVICE_FIXED,
+    DEVICE_LIKELY_FIXED
+} device_removability_t;
+
+enum removable_evidence {
+    REMOVAL_MEDIA_FLAG           = 1u << 0,
+    REMOVAL_EXTERNAL_LOCATION    = 1u << 1,
+    REMOVAL_FIXED_LOCATION       = 1u << 2,
+    REMOVAL_SD_MEDIA             = 1u << 3,
+    REMOVAL_MMC_MEDIA            = 1u << 4,
+    REMOVAL_EXTERNAL_TRANSPORT   = 1u << 5,
+    REMOVAL_FIXED_TRANSPORT      = 1u << 6,
+    REMOVAL_CARD_READER_HINT     = 1u << 7,
+    REMOVAL_PORTABLE_DEVICE_HINT = 1u << 8,
+    REMOVAL_VIRTUAL_TRANSPORT    = 1u << 9,
+    REMOVAL_BRIDGED_TRANSPORT    = 1u << 10
+};
+
 typedef struct {
     char path[MAX_PATH_LEN];
     char name[256];
@@ -219,7 +242,9 @@ typedef struct {
     uint64_t node_inode;
     uint64_t node_rdev;
     uint64_t disk_sequence;
-    int removable;
+    unsigned removal_evidence;
+    device_removability_t removability;
+    const char *removability_reason;
     int readonly;
     int mounted;
     char mount_point[MAX_PATH_LEN];
@@ -1629,34 +1654,140 @@ uint32_t get_device_sector_size(const char *path) {
     return sector;
 }
 
-int is_device_removable(const char *path) {
-#if defined(__linux__)
-    char sysfs_path[512];
-    char base_name[128];
-    if (linux_block_name_from_path(path, base_name, sizeof(base_name)) != 0) return 0;
-
-    snprintf(sysfs_path, sizeof(sysfs_path),
-             "/sys/block/%s/removable", base_name);
-
-    FILE *f = fopen(sysfs_path, "r");
-    if (f) {
-        int removable = 0;
-        if (fscanf(f, "%d", &removable) == 1) {
-            fclose(f);
-            return removable;
-        }
-        fclose(f);
+static const char *removability_name(device_removability_t type) {
+    switch (type) {
+        case DEVICE_REMOVABLE: return "Removable";
+        case DEVICE_LIKELY_REMOVABLE: return "Likely removable";
+        case DEVICE_FIXED: return "Fixed";
+        case DEVICE_LIKELY_FIXED: return "Likely fixed";
+        default: return "Unknown";
     }
+}
+
+static void set_removability(device_t *dev, device_removability_t type, const char *reason) {
+    dev->removability = type;
+    dev->removability_reason = reason;
+}
+
+/* Match model/vendor words independent of case, spacing and punctuation.
+ * Brand, capacity, SSD technology and SCSI device names are ambiguous. */
+static void device_model_hints(const device_t *dev, int *portable, int *fixed, int *card) {
+    char description[sizeof(dev->model) + sizeof(dev->vendor) + 4];
+    snprintf(description, sizeof(description), " %s %s ", dev->vendor, dev->model);
+    size_t used = 0;
+    for (size_t i = 0; description[i]; ++i) {
+        unsigned char ch = (unsigned char)description[i];
+        if (isalnum(ch)) description[used++] = (char)tolower(ch);
+        else if (used == 0 || description[used - 1] != ' ') description[used++] = ' ';
+    }
+    if (used && description[used - 1] != ' ') description[used++] = ' ';
+    description[used] = '\0';
+
+    const char *const portable_words[] = {
+        " usb ", " usb2 ", " usb3 ", " flash drive ", " thumb drive ", " pen drive ",
+        " portable ", " external ", " datatraveler ", " jetflash ", " cruzer ", NULL
+    };
+    const char *const card_words[] = {" card reader ", " sd card ", " microsd ", " sdhc ", " sdxc ", " compactflash ", NULL};
+    const char *const fixed_words[] = {" internal ", " embedded ", " emmc ", " non removable ", NULL};
+    *portable = *fixed = *card = 0;
+    for (int i = 0; portable_words[i]; ++i)
+        if (strstr(description, portable_words[i])) *portable = 1;
+    for (int i = 0; fixed_words[i]; ++i)
+        if (strstr(description, fixed_words[i])) *fixed = 1;
+    for (int i = 0; card_words[i]; ++i)
+        if (strstr(description, card_words[i])) *card = 1;
+}
+
+/* Physical location and removable media are distinct. A fixed USB reader can
+ * contain a removable card; a USB SSD usually reports fixed media. Hardware
+ * evidence wins over descriptive hints. Scores express relative evidence,
+ * with an uncertainty band when weaker signals disagree or are absent.
+ * These labels are advisory; write authorization has its own safety checks. */
+static void classify_device(device_t *dev) {
+    unsigned evidence = dev->removal_evidence;
+    if (evidence & REMOVAL_VIRTUAL_TRANSPORT) {
+        set_removability(dev, DEVICE_REMOVABILITY_UNKNOWN, "Virtual or network-backed storage");
+        return;
+    }
+    if (evidence & (REMOVAL_MEDIA_FLAG | REMOVAL_SD_MEDIA)) {
+        set_removability(dev, DEVICE_REMOVABLE, evidence & REMOVAL_SD_MEDIA ?
+                         "SD card media" : "Hardware reports removable media");
+        return;
+    }
+    if ((evidence & (REMOVAL_EXTERNAL_LOCATION | REMOVAL_FIXED_LOCATION)) == (REMOVAL_EXTERNAL_LOCATION | REMOVAL_FIXED_LOCATION)) {
+        set_removability(dev, DEVICE_REMOVABILITY_UNKNOWN, "Conflicting physical location information");
+        return;
+    }
+    if (evidence & REMOVAL_EXTERNAL_LOCATION) {
+        set_removability(dev, DEVICE_REMOVABLE, "Hardware reports an external or removable connection");
+        return;
+    }
+    int portable_model, fixed_model, card_model;
+    device_model_hints(dev, &portable_model, &fixed_model, &card_model);
+    /* Card-reader metadata describes the media even if the reader is built in. */
+    if ((evidence & REMOVAL_FIXED_LOCATION) && !(evidence & REMOVAL_CARD_READER_HINT) && !card_model) {
+        set_removability(dev, DEVICE_FIXED, "Hardware reports a built-in connection");
+        return;
+    }
+
+    int removable_score = 3 * (portable_model || card_model);
+    int fixed_score = 3 * fixed_model;
+    if (evidence & REMOVAL_EXTERNAL_TRANSPORT) removable_score += 6;
+    else if (evidence & REMOVAL_BRIDGED_TRANSPORT) removable_score += 3;
+    else if (evidence & REMOVAL_FIXED_TRANSPORT) fixed_score += 5;
+    if (evidence & (REMOVAL_CARD_READER_HINT | REMOVAL_PORTABLE_DEVICE_HINT)) removable_score += 4;
+    if (evidence & REMOVAL_MMC_MEDIA) fixed_score += 6;
+
+    if (removable_score >= 3 && removable_score - fixed_score >= 3) {
+        const char *reason = evidence & REMOVAL_CARD_READER_HINT ? "Card-reader metadata" :
+                             card_model ? "Removable-card model" :
+                             evidence & REMOVAL_EXTERNAL_TRANSPORT ? "External-capable transport" :
+                             evidence & REMOVAL_BRIDGED_TRANSPORT ? "Bridged storage transport" :
+                             evidence & REMOVAL_PORTABLE_DEVICE_HINT ? "Portable-drive metadata" : "Portable-drive model";
+        set_removability(dev, DEVICE_LIKELY_REMOVABLE, reason);
+    } else if (fixed_score >= 3 && fixed_score - removable_score >= 3) {
+        const char *reason = evidence & REMOVAL_MMC_MEDIA ? "MMC media (typically embedded)" :
+                             evidence & REMOVAL_FIXED_TRANSPORT ? "Typically internal transport" : "Fixed-drive model";
+        set_removability(dev, DEVICE_LIKELY_FIXED, reason);
+    } else {
+        set_removability(dev, DEVICE_REMOVABILITY_UNKNOWN, removable_score || fixed_score ?
+                         "Conflicting or weak removal signals" : "Insufficient device metadata");
+    }
+}
+
+/* Match driver instances such as umass-sim0 without confusing da1 and da10. */
+static int numbered_driver(const char *name, const char *driver) {
+    size_t len = strlen(driver);
+    return !strncmp(name, driver, len) && isdigit((unsigned char)name[len]) &&
+           !name[len + strspn(name + len, "0123456789")];
+}
+
+static unsigned UI_UNUSED bsd_transport_evidence(const char *driver) {
+    const char *const external[] = {"umass-sim", "umass", "uas", "usb", "uhub", "sbp", "sbp_targ", "firewire", NULL};
+    const char *const fixed[] = {"ahcich", "ahci", "ata", "atabus", "ad", "ada", "wd", "nvme", "nvd", "nda", NULL};
+    const char *const virtual[] = {"virtio", "vtblk", "vtscsi", "vd", "xbd", "vnd", "md", "cgd", "raid", NULL};
+    for (int i = 0; external[i]; ++i) if (numbered_driver(driver, external[i])) return REMOVAL_EXTERNAL_TRANSPORT;
+    for (int i = 0; fixed[i]; ++i) if (numbered_driver(driver, fixed[i])) return REMOVAL_FIXED_TRANSPORT;
+    for (int i = 0; virtual[i]; ++i) if (numbered_driver(driver, virtual[i])) return REMOVAL_VIRTUAL_TRANSPORT;
     return 0;
-#elif defined(__FreeBSD__) || defined(__DragonFly__)
-    const char *name = strrchr(path, '/');
-    if (name) name++;
-    else name = path;
-    return (strncmp(name, "da", 2) == 0);
-#else
-    (void)path;
-    return 1;
-#endif
+}
+
+static void UI_UNUSED bsd_card_evidence(device_t *dev) {
+    /* The MMC disk drivers prefix their hardware-generated description with
+     * the card family (SD, SDHC, MMC or MMCHC). */
+    if (!numbered_driver(dev->name, "mmcsd") && !numbered_driver(dev->name, "sdda")) return;
+    if (!strncmp(dev->model, "SD ", 3) || !strncmp(dev->model, "SDHC ", 5))
+        dev->removal_evidence |= REMOVAL_SD_MEDIA;
+    else if (!strncmp(dev->model, "MMC ", 4) || !strncmp(dev->model, "MMCHC ", 6))
+        dev->removal_evidence |= REMOVAL_MMC_MEDIA;
+}
+
+static void UI_UNUSED note_device_transport(device_t *dev, unsigned evidence, const char *bus) {
+    if (!evidence) return;
+    if (!dev->bus[0] || ((evidence & REMOVAL_EXTERNAL_TRANSPORT) &&
+                        !(dev->removal_evidence & REMOVAL_EXTERNAL_TRANSPORT)))
+        snprintf(dev->bus, sizeof(dev->bus), "%s", bus);
+    dev->removal_evidence |= evidence;
 }
 
 int is_device_readonly(const char *path) {
@@ -1692,6 +1823,151 @@ int is_device_readonly(const char *path) {
 }
 
 #if defined(__linux__)
+static int linux_read_attribute(const char *directory, const char *attribute, char *value, size_t len) {
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/%s", directory, attribute) >= (int)sizeof(path)) return -1;
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int ok = fgets(value, (int)len, f) != NULL;
+    fclose(f);
+    if (!ok) return -1;
+    size_t n = strlen(value);
+    if (n == len - 1 && value[n - 1] != '\n') return -1;
+    while (n && isspace((unsigned char)value[n - 1])) value[--n] = '\0';
+    return 0;
+}
+
+static int linux_subsystem(const char *directory, char *name, size_t len) {
+    char path[PATH_MAX], link[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/subsystem", directory) >= (int)sizeof(path)) return -1;
+    ssize_t n = readlink(path, link, sizeof(link) - 1);
+    if (n <= 0 || (size_t)n == sizeof(link) - 1) return -1;
+    link[n] = '\0';
+    const char *base = strrchr(link, '/');
+    base = base ? base + 1 : link;
+    size_t size = strlen(base);
+    if (size >= len) return -1;
+    memcpy(name, base, size + 1);
+    return 0;
+}
+
+/* Optional udev properties fill in gaps on systems where the live transport
+ * is unavailable. A udev database is not required, and its bus hints never
+ * override the live kernel's bus information. */
+static void linux_udev_evidence(const char *block, const char *udev_dir, device_t *dev) {
+    char number[64], path[PATH_MAX], bus[64] = "";
+    unsigned major_number, minor_number;
+    char extra;
+    if (linux_read_attribute(block, "dev", number, sizeof(number)) ||
+        sscanf(number, "%u:%u%c", &major_number, &minor_number, &extra) != 2 ||
+        snprintf(path, sizeof(path), "%s/b%u:%u", udev_dir, major_number, minor_number) >= (int)sizeof(path))
+        return;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    unsigned evidence = 0;
+    const char *path_bus = NULL;
+    char *line = NULL;
+    size_t capacity = 0;
+    while (getline(&line, &capacity, f) >= 0) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!strncmp(line, "E:ID_BUS=", 9)) snprintf(bus, sizeof(bus), "%s", line + 9);
+        else if (!strncmp(line, "E:ID_PATH=", 10)) {
+            const char *value = line + 10;
+            if (strstr(value, "-usb-") || strstr(value, "-usbv2-") || strstr(value, "-usbv3-"))
+                path_bus = "USB";
+            else if (strstr(value, "-ieee1394-")) path_bus = "FireWire";
+            else if (strstr(value, "-thunderbolt-")) path_bus = "Thunderbolt";
+        } else if (!strcmp(line, "E:ID_DRIVE_THUMB=1")) evidence |= REMOVAL_PORTABLE_DEVICE_HINT;
+        else if (!strcmp(line, "E:ID_DRIVE_FLASH_SD=1") || !strcmp(line, "E:ID_DRIVE_FLASH_CF=1") ||
+                 !strcmp(line, "E:ID_DRIVE_FLASH_MS=1") || !strcmp(line, "E:ID_DRIVE_FLASH_SM=1"))
+            evidence |= REMOVAL_CARD_READER_HINT;
+    }
+    int ok = !ferror(f);
+    free(line);
+    fclose(f);
+    if (!ok) return;
+
+    if (!(dev->removal_evidence & (REMOVAL_MMC_MEDIA | REMOVAL_VIRTUAL_TRANSPORT)))
+        dev->removal_evidence |= evidence;
+    if (dev->removal_evidence & (REMOVAL_EXTERNAL_TRANSPORT | REMOVAL_FIXED_TRANSPORT |
+                                 REMOVAL_VIRTUAL_TRANSPORT | REMOVAL_SD_MEDIA | REMOVAL_MMC_MEDIA)) return;
+    if (path_bus) note_device_transport(dev, REMOVAL_EXTERNAL_TRANSPORT, path_bus);
+    else if (!strcmp(bus, "usb") || !strcmp(bus, "firewire") ||
+        !strcmp(bus, "thunderbolt") || !strcmp(bus, "esata"))
+        note_device_transport(dev, REMOVAL_EXTERNAL_TRANSPORT, bus);
+    else if (!strcmp(bus, "ata") || !strcmp(bus, "sata") || !strcmp(bus, "nvme") || !strcmp(bus, "sas"))
+        note_device_transport(dev, REMOVAL_FIXED_TRANSPORT, bus);
+    else if (!strcmp(bus, "virtio") || !strcmp(bus, "iscsi"))
+        note_device_transport(dev, REMOVAL_VIRTUAL_TRANSPORT, bus);
+}
+
+/* Walk actual device ancestors so a USB-to-SATA/NVMe bridge is still detected
+ * as USB, and the fixed PCI controller beneath a USB port is not mistaken for
+ * the location of its attached storage. The numeric block removable flag only
+ * describes the medium, while the USB/PCI removable strings describe location. */
+static void linux_removal_evidence(const char *sysfs, const char *udev_dir, device_t *dev) {
+    char block[PATH_MAX], node[PATH_MAX], devices[PATH_MAX], value[128];
+    if (snprintf(block, sizeof(block), "%s/block/%s", sysfs, dev->name) >= (int)sizeof(block) ||
+        snprintf(devices, sizeof(devices), "%s/devices/", sysfs) >= (int)sizeof(devices)) return;
+    if (linux_read_attribute(block, "removable", value, sizeof(value)) == 0 && !strcmp(value, "1"))
+        dev->removal_evidence |= REMOVAL_MEDIA_FLAG;
+
+    int usb_endpoint_seen = 0, usb_fixed = 0, pci_endpoint_seen = 0, pci_fixed = 0, nvme = 0;
+    size_t devices_len = strlen(devices);
+    if (realpath(block, node) && !strncmp(node, devices, devices_len)) {
+        if (!strncmp(node + devices_len, "virtual/", 8))
+            note_device_transport(dev, REMOVAL_VIRTUAL_TRANSPORT, "Virtual");
+        while (strlen(node) > devices_len) {
+            char *slash = strrchr(node, '/');
+            const char *name = slash + 1;
+            char subsystem[64] = "";
+            (void)linux_subsystem(node, subsystem, sizeof(subsystem));
+            if (!strcmp(subsystem, "usb")) {
+                note_device_transport(dev, REMOVAL_EXTERNAL_TRANSPORT, "USB");
+                /* Only physical USB devices have meaningful port location. */
+                if (!numbered_driver(name, "usb") && !strchr(name, ':')) {
+                    if (linux_read_attribute(node, "removable", value, sizeof(value)) == 0) {
+                        if (!strcmp(value, "removable")) dev->removal_evidence |= REMOVAL_EXTERNAL_LOCATION;
+                        if (!usb_endpoint_seen && !strcmp(value, "fixed")) usb_fixed = 1;
+                    }
+                    usb_endpoint_seen = 1;
+                }
+            } else if (!strcmp(subsystem, "pci")) {
+                if (linux_read_attribute(node, "removable", value, sizeof(value)) == 0) {
+                    if (!strcmp(value, "removable")) dev->removal_evidence |= REMOVAL_EXTERNAL_LOCATION;
+                    if (!pci_endpoint_seen && !strcmp(value, "fixed")) pci_fixed = 1;
+                }
+                pci_endpoint_seen = 1;
+            } else if (!strcmp(subsystem, "firewire") || !strcmp(subsystem, "thunderbolt")) {
+                note_device_transport(dev, REMOVAL_EXTERNAL_TRANSPORT,
+                                      !strcmp(subsystem, "firewire") ? "FireWire" : "Thunderbolt");
+            } else if (!strcmp(subsystem, "mmc")) {
+                if (linux_read_attribute(node, "type", value, sizeof(value)) == 0) {
+                    if (!strcmp(value, "SD") || !strcmp(value, "SDcombo"))
+                        note_device_transport(dev, REMOVAL_SD_MEDIA, "SD");
+                    else if (!strcmp(value, "MMC"))
+                        note_device_transport(dev, REMOVAL_MMC_MEDIA, "MMC");
+                }
+            } else if (!strcmp(subsystem, "nvme")) {
+                nvme = 1;
+                note_device_transport(dev, REMOVAL_FIXED_TRANSPORT, "NVMe");
+            } else if (!strcmp(subsystem, "ata") || numbered_driver(name, "ata") ||
+                       !strcmp(subsystem, "sas_device")) {
+                note_device_transport(dev, REMOVAL_FIXED_TRANSPORT,
+                                      !strcmp(subsystem, "sas_device") ? "SAS" : "ATA");
+            } else if (!strcmp(subsystem, "virtio") || !strcmp(subsystem, "xen") ||
+                       !strcmp(subsystem, "vmbus") || !strcmp(subsystem, "iscsi_session")) {
+                note_device_transport(dev, REMOVAL_VIRTUAL_TRANSPORT, subsystem);
+            }
+            *slash = '\0';
+        }
+        if (!(dev->removal_evidence & REMOVAL_EXTERNAL_LOCATION) &&
+            (usb_fixed || (nvme && pci_fixed && !(dev->removal_evidence & REMOVAL_EXTERNAL_TRANSPORT))))
+            dev->removal_evidence |= REMOVAL_FIXED_LOCATION;
+    }
+    linux_udev_evidence(block, udev_dir, dev);
+}
+
 void get_device_model_linux(const char *dev_name, char *model, size_t len) {
     char sysfs_path[512];
     char dev_path[160];
@@ -1771,11 +2047,11 @@ int enumerate_devices_linux(device_t *devices, int max_devices) {
         if (dev->size == 0) continue;
         
         dev->sector_size = get_device_sector_size(dev->path);
-        dev->removable = is_device_removable(dev->path);
         dev->readonly = is_device_readonly(dev->path);
         
         get_device_model_linux(entry->d_name, dev->model, sizeof(dev->model));
         get_device_vendor_linux(entry->d_name, dev->vendor, sizeof(dev->vendor));
+        linux_removal_evidence("/sys", "/run/udev/data", dev);
         
         count++;
     }
@@ -1832,6 +2108,7 @@ static int UI_UNUSED parse_macos_disk_info(const char *info, device_t *dev) {
         return -1;
     if (diskutil_field(info, "Virtual", value, sizeof(value)) == 0 && strcmp(value, "No") != 0)
         return -1;
+    dev->removal_evidence |= REMOVAL_EXTERNAL_LOCATION;
     if (diskutil_field(info, "Disk Size", value, sizeof(value)) == 0 ||
         diskutil_field(info, "Total Size", value, sizeof(value)) == 0) {
         const char *bytes = strchr(value, '(');
@@ -1882,7 +2159,6 @@ int enumerate_devices_macos(device_t *devices, int max_devices) {
         if (parse_macos_external_heading(line, dev->path, sizeof(dev->path)) != 0)
             continue;
         snprintf(dev->name, sizeof(dev->name), "%s", dev->path + 6);
-        dev->removable = 1;
 
         /* diskutil supplies geometry without requiring an unprivileged open of rdisk. */
         char info[32 * 1024];
@@ -1903,6 +2179,149 @@ int enumerate_devices_macos(device_t *devices, int max_devices) {
 #endif
 }
 
+/* CAM's verbose listing identifies the adapter for each SCSI bus. A da disk
+ * can be attached to USB, SATA, a RAID controller or a virtual adapter. */
+static void UI_UNUSED parse_cam_removal_evidence(char *listing, device_t *devices, int count) {
+    int bus_number = -1;
+    char adapter[64] = "", *save = NULL;
+    for (char *line = strtok_r(listing, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        int number;
+        char driver[64];
+        if (sscanf(line, " scbus%d on %63s", &number, driver) == 2) {
+            bus_number = number;
+            snprintf(adapter, sizeof(adapter), "%s", driver);
+            continue;
+        }
+        char *bus = strstr(line, " at scbus");
+        char *peripherals = strrchr(line, '(');
+        char *end = strrchr(line, ')');
+        if (!bus || sscanf(bus, " at scbus%d", &number) != 1 || number != bus_number ||
+            !peripherals || peripherals <= bus || !end || end <= peripherals) continue;
+        *end = '\0';
+        char *names = NULL;
+        for (char *name = strtok_r(peripherals + 1, ", \t", &names); name;
+             name = strtok_r(NULL, ", \t", &names)) {
+            for (int i = 0; i < count; ++i) {
+                device_t *dev = &devices[i];
+                if (strcmp(name, dev->name)) continue;
+                note_device_transport(dev, bsd_transport_evidence(adapter), adapter);
+                char *model = strchr(line, '<');
+                char *model_end = model ? strchr(model + 1, '>') : NULL;
+                if (!dev->model[0] && model_end && model_end < bus)
+                    snprintf(dev->model, sizeof(dev->model), "%.*s", (int)(model_end - model - 1), model + 1);
+                bsd_card_evidence(dev);
+                break;
+            }
+        }
+    }
+}
+
+#if defined(__FreeBSD__) || defined(__DragonFly__)
+static void bsd_cam_evidence(device_t *devices, int count) {
+    if (!count || access("/dev/xpt0", R_OK | W_OK) != 0) return;
+    char *listing = malloc(256 * 1024);
+    if (!listing) return;
+    const char *args[] = {"camcontrol", "devlist", "-v", NULL};
+    if (run_cmdv_capture(args, listing, 256 * 1024) == 0)
+        parse_cam_removal_evidence(listing, devices, count);
+    free(listing);
+}
+
+static void bsd_disk_evidence(device_t *dev) {
+    dev->removal_evidence |= bsd_transport_evidence(dev->name);
+    bsd_card_evidence(dev);
+    if (numbered_driver(dev->name, "da")) {
+        char key[128], flags[512] = "";
+        snprintf(key, sizeof(key), "kern.cam.da.%s.flags", dev->name + 2);
+        size_t len = sizeof(flags) - 1;
+        if (sysctlbyname(key, flags, &len, NULL, 0) == 0 && strstr(flags, "PACK_REMOVABLE"))
+            dev->removal_evidence |= REMOVAL_MEDIA_FLAG;
+    }
+#if defined(__FreeBSD__) && defined(DIOCGATTR)
+    int fd = open(dev->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd >= 0) {
+        struct diocgattr_arg attr = {0};
+        snprintf(attr.name, sizeof(attr.name), "GEOM::attachment");
+        attr.len = sizeof(attr.value.str);
+        if (ioctl(fd, DIOCGATTR, &attr) == 0) {
+            attr.value.str[sizeof(attr.value.str) - 1] = '\0';
+            note_device_transport(dev, bsd_transport_evidence(attr.value.str), attr.value.str);
+        }
+        close(fd);
+    }
+#endif
+}
+#endif
+
+/* NetBSD drvctl -lt reports the current tree with two spaces per depth. Match
+ * the entire device name and inherit the transport of its actual ancestors. */
+static void UI_UNUSED parse_netbsd_removal_evidence(char *tree, device_t *devices, int count) {
+    unsigned ancestors[64] = {0};
+    size_t previous_depth = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(tree, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        size_t spaces = strspn(line, " "), depth = spaces / 2;
+        const char *name = line + spaces;
+        if (spaces % 2 || depth >= sizeof(ancestors) / sizeof(ancestors[0]) || depth > previous_depth + 1)
+            continue;
+        unsigned evidence = bsd_transport_evidence(name);
+        if (depth) evidence |= ancestors[depth - 1];
+        ancestors[depth] = evidence;
+        previous_depth = depth;
+        for (int i = 0; i < count; ++i) {
+            if (!strcmp(devices[i].name, name)) devices[i].removal_evidence |= evidence;
+        }
+    }
+}
+
+#if defined(__OpenBSD__) || defined(__NetBSD__)
+static void bsd_disklabel_evidence(device_t *dev) {
+    dev->removal_evidence |= bsd_transport_evidence(dev->name);
+    int fd = open(dev->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return;
+    struct disklabel label = {0};
+#if defined(__NetBSD__)
+    if (ioctl(fd, DIOCGDEFLABEL, &label) == 0) {
+        if (label.d_flags & D_REMOVABLE) dev->removal_evidence |= REMOVAL_MEDIA_FLAG;
+        snprintf(dev->model, sizeof(dev->model), "%.*s", (int)sizeof(label.d_typename), label.d_typename);
+    }
+#else
+    if (ioctl(fd, DIOCGPDINFO, &label) == 0)
+        snprintf(dev->model, sizeof(dev->model), "%.*s", (int)sizeof(label.d_packname), label.d_packname);
+    if (numbered_driver(dev->name, "sd")) {
+        struct scsi_addr address = {0};
+        if (ioctl(fd, SCIOCIDENTIFY, &address) == 0) {
+            if (address.type == TYPE_ATAPI) note_device_transport(dev, REMOVAL_BRIDGED_TRANSPORT, "USB/ATAPI");
+            else if (address.type == TYPE_SCSI) note_device_transport(dev, REMOVAL_FIXED_TRANSPORT, "SCSI");
+        }
+
+        /* Standard read-only SCSI INQUIRY reports the removable-media bit,
+         * vendor and model even when a drive has no native disklabel. */
+        unsigned char inquiry[36] = {0};
+        scsireq_t request = {0};
+        request.flags = SCCMD_READ;
+        request.timeout = 2000;
+        request.cmdlen = 6;
+        request.cmd[0] = 0x12; /* INQUIRY */
+        request.cmd[4] = sizeof(inquiry);
+        request.databuf = (char *)inquiry;
+        request.datalen = sizeof(inquiry);
+        request.senselen = sizeof(request.sense);
+        if (ioctl(fd, SCIOCCOMMAND, &request) == 0 && request.retsts == SCCMD_OK && request.datalen_used >= 2) {
+            if (inquiry[1] & 0x80) dev->removal_evidence |= REMOVAL_MEDIA_FLAG;
+            if (request.datalen_used >= 32) {
+                for (size_t i = 8; i < 32; ++i)
+                    if (inquiry[i] < 32 || inquiry[i] > 126) inquiry[i] = ' ';
+                snprintf(dev->vendor, sizeof(dev->vendor), "%.8s", (char *)inquiry + 8);
+                snprintf(dev->model, sizeof(dev->model), "%.16s", (char *)inquiry + 16);
+            }
+        }
+    }
+#endif
+    close(fd);
+}
+#endif
+
 int enumerate_devices_freebsd(device_t *devices, int max_devices) {
 #if defined(__FreeBSD__)
     char *listing = malloc(256 * 1024);
@@ -1921,7 +2340,6 @@ int enumerate_devices_freebsd(device_t *devices, int max_devices) {
             memset(current, 0, sizeof(*current));
             snprintf(current->name, sizeof(current->name), "%s", name);
             snprintf(current->path, sizeof(current->path), "/dev/%s", name);
-            current->removable = is_device_removable(current->path);
             current->size = get_device_size(current->path);
             current->sector_size = get_device_sector_size(current->path);
             current->readonly = is_device_readonly(current->path);
@@ -1942,15 +2360,19 @@ int enumerate_devices_freebsd(device_t *devices, int max_devices) {
             char *descr = strstr(line, "descr:") + 6;
             while (*descr == ' ') descr++;
             snprintf(current->model, sizeof(current->model), "%s", descr);
+        } else if (current && diskutil_field(line, "attachment", name, sizeof(name)) == 0) {
+            note_device_transport(current, bsd_transport_evidence(name), name);
         }
     }
     free(listing);
     int visible = 0;
     for (int i = 0; i < count; ++i) {
         if (!devices[i].size) continue;
+        bsd_disk_evidence(&devices[i]);
         if (visible != i) devices[visible] = devices[i];
         ++visible;
     }
+    bsd_cam_evidence(devices, visible);
     return visible;
 #elif defined(__DragonFly__)
     /* DragonFly uses native disk slices, rather than FreeBSD's GEOM. */
@@ -1974,11 +2396,14 @@ int enumerate_devices_freebsd(device_t *devices, int max_devices) {
         snprintf(dev->name, sizeof(dev->name), "%s", entry->d_name);
         dev->size = get_device_size(dev->path);
         dev->sector_size = get_device_sector_size(dev->path);
-        dev->removable = is_device_removable(dev->path);
         dev->readonly = is_device_readonly(dev->path);
-        if (dev->size && dev->sector_size) ++count;
+        if (dev->size && dev->sector_size) {
+            bsd_disk_evidence(dev);
+            ++count;
+        }
     }
     closedir(dir);
+    bsd_cam_evidence(devices, count);
     return count;
 #else
     (void)devices; (void)max_devices;
@@ -2017,7 +2442,7 @@ int enumerate_devices_openbsd(device_t *devices, int max_devices) {
                 if (dev->size > 0) {
                     dev->sector_size = get_device_sector_size(dev->path);
                     dev->readonly = is_device_readonly(dev->path);
-                    dev->removable = (strncmp(token, "sd", 2) == 0);
+                    bsd_disklabel_evidence(dev);
                     count++;
                 }
             }
@@ -2060,12 +2485,21 @@ int enumerate_devices_netbsd(device_t *devices, int max_devices) {
                 if (dev->size > 0) {
                     dev->sector_size = get_device_sector_size(dev->path);
                     dev->readonly = is_device_readonly(dev->path);
-                    dev->removable = (strncmp(token, "sd", 2) == 0);
+                    bsd_disklabel_evidence(dev);
                     count++;
                 }
             }
             
             token = strtok(NULL, " ");
+        }
+    }
+    if (count && access("/dev/drvctl", R_OK) == 0) {
+        char *tree = malloc(256 * 1024);
+        if (tree) {
+            const char *tree_args[] = {"drvctl", "-lt", NULL};
+            if (run_cmdv_capture(tree_args, tree, 256 * 1024) == 0)
+                parse_netbsd_removal_evidence(tree, devices, count);
+            free(tree);
         }
     }
     
@@ -2172,6 +2606,7 @@ int enumerate_devices(device_t *devices, int max_devices) {
         snprintf(seq_path, sizeof(seq_path), "/sys/block/%s/diskseq", dev->name);
         dev->disk_sequence = read_u64_file(seq_path);
 #endif
+        classify_device(dev);
         if (visible != i) devices[visible] = *dev;
         ++visible;
     }
@@ -4145,14 +4580,18 @@ static void device_probe_finished(GObject *source, GAsyncResult *result,
     GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(app.device_list));
     for (int i = 0; i < app.device_count; ++i) {
         device_t *dev = &app.devices[i];
-        char size[32], model[512];
+        char size[32], model[512], details[256];
         format_size(dev->size, size, sizeof(size));
-        snprintf(model, sizeof(model), "%s%s%s", dev->model[0] ? dev->model : "Disk",
-                 dev->readonly ? " · Read-only" : "",
-                 dev->removable ? " · External" : "");
+        snprintf(model, sizeof(model), "%s%s", dev->model[0] ? dev->model : "Disk",
+                 dev->readonly ? " · Read-only" : "");
+        snprintf(details, sizeof(details), "%s%s%s", dev->removability_reason,
+                 dev->bus[0] ? " · " : "", dev->bus);
+        gchar *tooltip = g_markup_escape_text(details, -1);
         GtkTreeIter iter;
         gtk_list_store_append(app.device_store, &iter);
-        gtk_list_store_set(app.device_store, &iter, 0, dev->path, 1, i, 2, size, 3, model, -1);
+        gtk_list_store_set(app.device_store, &iter, 0, dev->path, 1, i, 2, size, 3, model,
+                           4, removability_name(dev->removability), 5, tooltip, -1);
+        g_free(tooltip);
         if (previous.path[0] && same_device(&previous, dev)) gtk_tree_selection_select_iter(selection, &iter);
     }
     update_ready_status();
@@ -4922,9 +5361,9 @@ void on_write_clicked(GtkButton *button, gpointer user_data) {
         GTK_WINDOW(app.window), GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE,
         "Erase %s and write the selected image?", app.selected_device->path);
     gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
-        "Device: %s (%s)\nImage: %s\n\nAll existing data on this drive will be lost.%s",
+        "Device: %s (%s)\nType: %s\nImage: %s\n\nAll existing data on this drive will be lost.%s",
         app.selected_device->model[0] ? app.selected_device->model : app.selected_device->path,
-        size, image_name, app.image.is_windows && !windows ?
+        size, removability_name(app.selected_device->removability), image_name, app.image.is_windows && !windows ?
         "\nA raw copy of a Windows installer ISO may not be bootable." : windows ?
         "\nWindows UEFI media will be prepared and checked before the drive is erased." : "");
     g_free(image_name);
@@ -5160,18 +5599,24 @@ void create_gui(void) {
     gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scrolled), GTK_SHADOW_IN);
     gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scrolled), 145);
     gtk_box_pack_start(GTK_BOX(device_box), scrolled, TRUE, TRUE, 0);
-    app.device_store = gtk_list_store_new(4, G_TYPE_STRING, G_TYPE_INT, G_TYPE_STRING, G_TYPE_STRING);
+    app.device_store = gtk_list_store_new(6, G_TYPE_STRING, G_TYPE_INT, G_TYPE_STRING, G_TYPE_STRING,
+                                         G_TYPE_STRING, G_TYPE_STRING);
     app.device_list = gtk_tree_view_new_with_model(GTK_TREE_MODEL(app.device_store));
     g_object_unref(app.device_store); /* The view retains the model. */
     gtk_label_set_mnemonic_widget(GTK_LABEL(device_label), app.device_list);
     gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(app.device_list), TRUE);
     gtk_tree_view_set_enable_search(GTK_TREE_VIEW(app.device_list), FALSE);
+    gtk_tree_view_set_tooltip_column(GTK_TREE_VIEW(app.device_list), 5);
 
     GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
     g_object_set(renderer, "ellipsize", PANGO_ELLIPSIZE_END, "ypad", 6, NULL);
     GtkTreeViewColumn *column = gtk_tree_view_column_new_with_attributes("Drive", renderer, "text", 3, NULL);
     gtk_tree_view_column_set_expand(column, TRUE);
     gtk_tree_view_column_set_min_width(column, 130);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(app.device_list), column);
+    renderer = gtk_cell_renderer_text_new();
+    g_object_set(renderer, "ypad", 6, NULL);
+    column = gtk_tree_view_column_new_with_attributes("Type", renderer, "text", 4, NULL);
     gtk_tree_view_append_column(GTK_TREE_VIEW(app.device_list), column);
     renderer = gtk_cell_renderer_text_new();
     g_object_set(renderer, "xalign", 1.0f, "ypad", 6, NULL);
@@ -5394,14 +5839,15 @@ int list_devices_cli(void) {
         printf("No accessible target disks found. Connect a drive and check permissions.\n");
         return 0;
     }
-    printf("%-20s %-12s %-8s %s\n", "Device", "Size", "Type", "Model");
+    printf("%-20s %-12s %-17s %s\n", "Device", "Size", "Type", "Model");
     for (int i = 0; i < app.device_count; i++) {
         device_t *dev = &app.devices[i];
         char size_str[32];
         format_size(dev->size, size_str, sizeof(size_str));
-        printf("%-20s %-12s %-8s %s%s\n", dev->path, size_str,
-               dev->removable ? "External" : "Fixed", dev->model,
-               dev->readonly ? " [Read-only]" : "");
+        printf("%-20s %-12s %-17s %s%s [%s%s%s]\n", dev->path, size_str,
+               removability_name(dev->removability), dev->model,
+               dev->readonly ? " [Read-only]" : "", dev->removability_reason,
+               dev->bus[0] ? ", " : "", dev->bus);
     }
     return 0;
 }
@@ -5480,6 +5926,7 @@ int cli_write(const char *image_path, const char *device_path,
     format_size(target->size, dev_size, sizeof(dev_size));
     printf("Image:  %s (%s, %s)\n", image_path, img_size, get_image_type_name(app.image.type));
     printf("Device: %s (%s, %s)\n", device_path, dev_size, target->model);
+    printf("Type:   %s (%s)\n", removability_name(target->removability), target->removability_reason);
     if (app.image.is_windows) printf("Mode:   Windows installer USB (FAT32, UEFI)\n");
     else if (app.image.compressed) printf("Mode:   Decompress while writing (%s)\n", get_image_type_name(app.image.type));
     else printf("Mode:   Raw disk image write\n");

@@ -137,6 +137,10 @@ List drives before selecting the target:
 uniximage-cli --list
 ```
 
+The GUI and CLI report each drive's type as **Removable**, **Likely removable**, **Fixed**, **Likely fixed**, or **Unknown**. Discovery considers physical location, media type, transport, driver topology and model information. When explicit hardware information is unavailable, weighted transport and model clues estimate the classification. Conflicting or insufficient evidence can produce an Unknown result. Linux also uses available udev properties to supplement sysfs. A USB-attached SSD can be identified as removable even when its media flag is clear, and native SD cards are distinguished from MMC/eMMC storage. BSD builds use their available CAM, GEOM, device-tree or SCSI information, and macOS uses Disk Utility's physical disk location. Hover over a drive in the GUI or use the CLI list to see the reason for its classification. [Linux device-location metadata](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-devices-removable) · [NetBSD device tree](https://man.netbsd.org/drvctl.8) · [FreeBSD CAM device listing](https://man.freebsd.org/cgi/man.cgi?query=camcontrol&sektion=8)
+
+The classification describes the drive's likely physical removability. Always verify the destination before erasing it. System-disk, active-swap, and target-identity checks operate independently of the displayed drive type.
+
 On Linux, replace the example device with the exact whole disk you intend to erase:
 
 ```sh
@@ -222,8 +226,8 @@ Intel macOS checks use conda-forge's prebuilt Quartz GTK3 packages and cached na
 To publish a new version after updating the source version:
 
 ```sh
-git tag v2.6.0
-git push origin v2.6.0
+git tag v2.7.0
+git push origin v2.7.0
 ```
 
 Binary archives contain the GTK and CLI executables, documentation, and desktop entry. macOS archives also include the application bundle. The Intel archive includes a packed native GTK runtime configured for installation into `/usr/local`. Other GUI archives require compatible GTK3 runtime libraries on the target system. Use the source installer for a different installation prefix, architecture or OS version.
@@ -234,7 +238,7 @@ Run the regression suite locally:
 make test
 ```
 
-GUI tests require a display, or `xvfb-run -a make test` on X11 systems. No test writes to a physical device. The suite covers the installer, authentication launch and theme changes, asynchronous file selection, raw and compressed transfers, cancellation, verification, 512-byte and 4 KiB FAT32 media, MBR/GPT checksums, UDF extraction, WIM splitting and invalid Windows media preflight. The Windows tests require the optional media tools. Their fixture includes synthetic WIM and PE headers and no Microsoft installation files.
+GUI tests require a display, or `xvfb-run -a make test` on X11 systems. No test writes to a physical device. The suite covers the installer, authentication launch and theme changes, asynchronous file selection, removable-drive classification using synthetic hardware metadata, raw and compressed transfers, cancellation, verification, 512-byte and 4 KiB FAT32 media, MBR/GPT checksums, UDF extraction, WIM splitting and invalid Windows media preflight. The Windows tests require the optional media tools. Their fixture includes synthetic WIM and PE headers and no Microsoft installation files.
 
 ## Troubleshooting
 
