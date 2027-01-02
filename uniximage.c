@@ -827,7 +827,7 @@ static int spawn_redirected(const char *path, const char *const argv[], char *co
 
 /* Capture complete, bounded command output. Only trailing line endings are
  * removed; diskutil and geom use multiple lines to describe each disk. */
-static int run_cmdv_capture(const char *const argv[], char *out, size_t out_len) {
+static int UI_UNUSED run_cmdv_capture(const char *const argv[], char *out, size_t out_len) {
     if (!out || out_len == 0) { errno = EINVAL; return -1; }
     out[0] = '\0';
     char cmd_path[PATH_MAX];
@@ -1292,7 +1292,7 @@ static int target_has_critical_mount_linux(const char *device) {
     FILE *swaps = fopen("/proc/swaps", "r");
     if (!swaps) return 1;
     char line[4096];
-    (void)fgets(line, sizeof(line), swaps); /* header */
+    if (!fgets(line, sizeof(line), swaps)) { fclose(swaps); return 1; } /* header */
     while (fgets(line, sizeof(line), swaps)) {
         char path[2048];
         if (sscanf(line, "%2047s", path) != 1 || path[0] != '/') continue;
@@ -2481,7 +2481,7 @@ static int UI_UNUSED target_has_critical_mount_portable(const char *device) {
 #endif
 }
 
-static int unmount_device(const char *device) {
+static int UI_UNUSED unmount_device(const char *device) {
     if (!device || !*device) return -1;
 #if defined(__APPLE__)
     char disk_path[MAX_PATH_LEN];
@@ -2947,7 +2947,7 @@ static int target_matches_fd(int fd, const device_t *expected, uint32_t sector) 
  * Prepare and validate a regular filesystem image before opening the USB disk.
  * See Microsoft's USB installation guidance and UEFI 2.10 removable boot rules.
  */
-#define WINDOWS_ALIGNMENT (1024ULL * 1024ULL)
+#define WINDOWS_ALIGNMENT UINT64_C(1048576)
 #define FAT32_MAX_FILE UINT32_MAX
 #define WINDOWS_WORKER_ARG "--prepare-windows-volume"
 
@@ -3178,18 +3178,9 @@ static int source_uses_udf(int fd) {
 
 /* Some systems do not expose an inherited regular file via /dev/fd/0. In that
  * case copy the retained ISO descriptor to the private workspace once. */
-static int stage_iso_path(const char *work, char out[MAX_PATH_LEN]) {
-    int fd = open("/dev/fd/0", O_RDONLY | O_CLOEXEC);
-    struct stat input_stat, fd_stat;
-    if (fd >= 0) {
-        int same = fstat(STDIN_FILENO, &input_stat) == 0 && fstat(fd, &fd_stat) == 0 &&
-                   S_ISREG(fd_stat.st_mode) && input_stat.st_ino == fd_stat.st_ino &&
-                   input_stat.st_dev == fd_stat.st_dev;
-        close(fd);
-        if (same) { snprintf(out, MAX_PATH_LEN, "/dev/fd/0"); return 0; }
-    }
+static int copy_retained_iso(const char *work, char out[MAX_PATH_LEN]) {
     if (path_join(out, work, "source.iso")) return -1;
-    fd = open(out, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd = open(out, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
     unsigned char *buffer = malloc(DEFAULT_BLOCK_SIZE);
     uint64_t offset = 0;
@@ -3211,6 +3202,19 @@ static int stage_iso_path(const char *work, char out[MAX_PATH_LEN]) {
     free(buffer);
     if (close(fd) != 0) result = -1;
     return result;
+}
+
+static int stage_iso_path(const char *work, char out[MAX_PATH_LEN]) {
+    int fd = open("/dev/fd/0", O_RDONLY | O_CLOEXEC);
+    struct stat input_stat, fd_stat;
+    if (fd >= 0) {
+        int same = fstat(STDIN_FILENO, &input_stat) == 0 && fstat(fd, &fd_stat) == 0 &&
+                   S_ISREG(fd_stat.st_mode) && input_stat.st_ino == fd_stat.st_ino &&
+                   input_stat.st_dev == fd_stat.st_dev;
+        close(fd);
+        if (same) { snprintf(out, MAX_PATH_LEN, "/dev/fd/0"); return 0; }
+    }
+    return copy_retained_iso(work, out);
 }
 
 static int split_windows_image(const char *work, const char *sources, const char *install,
@@ -3240,11 +3244,13 @@ static int split_windows_image(const char *work, const char *sources, const char
 static int copy_windows_to_fat(const char *tree, const char *volume) {
     DIR *dir = opendir(tree);
     if (!dir) return -1;
-    size_t used = 7, capacity = 32;
+    size_t used = 6, capacity = 32;
     const char **args = calloc(capacity, sizeof(*args));
     if (!args) { closedir(dir); return -1; }
     args[0] = "mcopy"; args[1] = "-i"; args[2] = volume; args[3] = "-s";
-    args[4] = "-Q"; args[5] = "-b"; args[6] = "-m";
+    /* mtools 4.0.31/4.0.32 can crash when batch mode is used (Debian #990486).
+     * Regular recursive copying works with both older and current releases. */
+    args[4] = "-Q"; args[5] = "-m";
     struct dirent *entry;
     int rc = 0;
     while ((entry = readdir(dir)) != NULL) {
@@ -3265,7 +3271,7 @@ static int copy_windows_to_fat(const char *tree, const char *volume) {
     closedir(dir);
     args[used] = "::/"; args[used + 1] = NULL;
     if (!rc) rc = stage_command(args, -1, 1);
-    for (size_t i = 7; i < used; ++i) free((void *)args[i]);
+    for (size_t i = 6; i < used; ++i) free((void *)args[i]);
     free(args);
     return rc;
 }
@@ -3334,8 +3340,18 @@ static int prepare_windows_volume_main(int argc, char **argv) {
     snprintf(output_arg, sizeof(output_arg), "-o%s", tree);
     const char *extract[] = {archive, "x", source_uses_udf(STDIN_FILENO) ? "-tUdf" : "-tIso",
                              "-y", "-bso0", "-bsp0", output_arg, iso, NULL};
-    if (lseek(STDIN_FILENO, 0, SEEK_SET) < 0 || stage_command(extract, STDIN_FILENO, 1))
-        return stage_error("7-Zip could not extract the Windows ISO.");
+    if (lseek(STDIN_FILENO, 0, SEEK_SET) < 0) return stage_error("Cannot rewind the Windows ISO.");
+    if (stage_command(extract, STDIN_FILENO, 1)) {
+        /* Older archive tools on systems with fdesc device nodes can reject
+         * an inherited regular file even though opening /dev/fd/0 succeeds. */
+        if (strcmp(iso, "/dev/fd/0")) return stage_error("7-Zip could not extract the Windows ISO.");
+        stage_message("Preparing a temporary ISO copy for the archive reader…");
+        const char *clear[] = {"rm", "-rf", tree, NULL};
+        if (stage_command(clear, -1, 1) || mkdir(tree, 0700) ||
+            !has_workspace_space(work, (uint64_t)input.st_size) || copy_retained_iso(work, iso) ||
+            !has_workspace_space(work, (uint64_t)input.st_size) || stage_command(extract, STDIN_FILENO, 1))
+            return stage_error("7-Zip could not read the staged Windows ISO.");
+    }
     if (strcmp(iso, "/dev/fd/0")) unlink(iso);
     int kind = 0;
     if (windows_boot_files(tree, sources, install, &kind, loader))
@@ -3390,8 +3406,8 @@ static int prepare_windows_volume_main(int argc, char **argv) {
     stage_message("Creating FAT32 Windows installer…");
     const char *format[] = {"mformat", "-i", volume, "-F", "-S", size_code, "-M", sector_size,
                             "-T", sectors, "-H", hidden, "-c", cluster, "-v", "WINUSB", "::", NULL};
-    if (stage_command(format, -1, 1) || copy_windows_to_fat(tree, volume))
-        return stage_error("Cannot format or populate the FAT32 staging image.");
+    if (stage_command(format, -1, 1)) return stage_error("Cannot format the FAT32 staging image.");
+    if (copy_windows_to_fat(tree, volume)) return stage_error("Cannot copy the Windows files into the FAT32 staging image.");
     stage_message("Checking Windows installer files…");
     char boot_path[128], install_path[128];
     snprintf(boot_path, sizeof(boot_path), "::/efi/boot/%s", loader);
@@ -3406,8 +3422,8 @@ static int prepare_windows_volume_main(int argc, char **argv) {
 }
 
 /* Preparation subprocesses have a separate process group so cancellation also
- * interrupts archive extraction and WIM splitting. Only async-signal-safe
- * descriptor and credential operations occur between fork and exec. */
+ * interrupts archive extraction and WIM splitting. The child performs only
+ * descriptor and credential operations before exec enters the new process. */
 static int staging_account(uid_t *uid, gid_t *gid, char home[MAX_PATH_LEN]) {
     *uid = geteuid(); *gid = getegid();
     home[0] = '\0';
@@ -3449,7 +3465,7 @@ static pid_t spawn_stage_process(const char *path, char *const argv[], char *con
 }
 
 static int wait_stage_process(pid_t pid, int fd, write_context_t *ctx) {
-    char line[512] = "", last[512] = "";
+    char line[512] = "", last[512] = "", detail[256] = "";
     size_t used = 0;
     int status = 0, ended = 0, cancelled = 0, polls = 0;
     if (fd >= 0) {
@@ -3476,7 +3492,10 @@ static int wait_stage_process(pid_t pid, int fd, write_context_t *ctx) {
                         if (!strncmp(line, prefix, strlen(prefix))) {
                             snprintf(last, sizeof(last), "%s", line + strlen(prefix));
                             if (ctx && !cancelled) set_write_status(ctx, STATE_PREPARING, 0, "%s", last);
-                        } else if (used) log_message("INFO", "%s", line);
+                        } else if (used) {
+                            snprintf(detail, sizeof(detail), "%.*s", (int)sizeof(detail) - 1, line);
+                            log_message("INFO", "%s", line);
+                        }
                         used = 0;
                     } else if (used + 1 < sizeof(line)) line[used++] = chunk[i];
                 }
@@ -3492,8 +3511,9 @@ static int wait_stage_process(pid_t pid, int fd, write_context_t *ctx) {
     /* A failed or cancelled child must not leave descendant tools running. */
     if (cancelled || status == -1 || !WIFEXITED(status) || WEXITSTATUS(status)) {
         (void)kill(-pid, SIGKILL);
-        if (ctx && !cancelled) set_write_status(ctx, STATE_ERROR, -1, "%s",
-            last[0] ? last : "Windows media preparation failed. Check 7-Zip, mtools and wimlib.");
+        if (ctx && !cancelled) set_write_status(ctx, STATE_ERROR, -1, "%s%s%s",
+            last[0] ? last : "Windows media preparation failed. Check 7-Zip, mtools and wimlib.",
+            detail[0] ? " " : "", detail);
         return -1;
     }
     return 0;

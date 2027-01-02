@@ -108,7 +108,7 @@ jobs:
           environment-name: uniximage-gtk
           create-args: >-
             -c conda-forge --strict-channel-priority gtk3=3.24.* pkg-config
-            7zip conda-pack
+            glib zlib expat freetype libintl-devel liblzma-devel 7zip conda-pack
           init-shell: none
           cache-environment: true
           cache-downloads: true
@@ -125,8 +125,10 @@ jobs:
           TARGET: ${{ matrix.target }}
           WINDOWS_TOOLS_PREFIX: ${{ runner.temp }}/uniximage-windows-tools
         run: |
+          set -eu
           export PATH="$WINDOWS_TOOLS_PREFIX/bin:$PATH"
-          pkg-config --exists gtk+-quartz-3.0
+          export PKG_CONFIG="$CONDA_PREFIX/bin/pkg-config"
+          "$PKG_CONFIG" --print-errors --exists gtk+-3.0 gtk+-quartz-3.0
           sh scripts/build-windows-tools.sh
           sh scripts/ci-build.sh "$TARGET"
       - name: Build, test and package

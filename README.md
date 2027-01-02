@@ -105,7 +105,7 @@ make
 On Intel macOS, Homebrew no longer provides Intel GTK3 bottles. A native Quartz build is available from conda-forge. With [micromamba](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html) installed, create the environment and run the installer inside it.
 
 ```sh
-micromamba create -n uniximage -c conda-forge 'gtk3=3.24.*' pkg-config 7zip
+micromamba create -n uniximage -c conda-forge 'gtk3=3.24.*' pkg-config glib zlib expat freetype libintl-devel liblzma-devel 7zip
 micromamba run -n uniximage sh -c 'curl -fsSL https://raw.githubusercontent.com/RobertFlexx/UnixImage/main/install.sh | sh -s -- --gui --windows-tools --prefix "$HOME/.local"'
 ```
 

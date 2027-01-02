@@ -49,6 +49,24 @@ if ! command -v wimlib-imagex >/dev/null 2>&1; then
     fetch_source wimlib.tar.gz https://wimlib.net/downloads/wimlib-1.14.5.tar.gz 84221a3abd5b91228f15f8e6065c335a336237b5738197b75bf419eea561a194
     tar -xzf wimlib.tar.gz
     cd wimlib-1.14.5
+    if [ "$(uname -s)" = OpenBSD ]; then
+        # OpenBSD has utimensat(AT_SYMLINK_NOFOLLOW) but no lutimes(). The
+        # preceding modern timestamp path handles symlinks on this system.
+        awk '
+          /if \(fd < 0 && !lutimes\(path, times\)\)/ {
+              print "#ifndef __OpenBSD__"
+              print
+              if (getline <= 0) exit 1
+              print
+              print "#endif"
+              found=1
+              next
+          }
+          { print }
+          END { if (!found) exit 1 }
+        ' src/unix_apply.c > src/unix_apply.c.new
+        mv src/unix_apply.c.new src/unix_apply.c
+    fi
     # FAT32 installer generation does not need NTFS or FUSE mount support.
     ./configure --prefix="$prefix" --disable-shared --without-ntfs-3g --without-fuse
     "$make_tool" -j 2
